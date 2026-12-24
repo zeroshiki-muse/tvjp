@@ -1,5 +1,15 @@
 # CHANGELOG — TVJP 開発の経緯
 
+## pip wheel (項目4、2026-12-24)
+
+- 2026-12-19 の指示の項目4を 2026-12-24 に実装した。pip wheel を作り、pip 経由でインストールできるようにした。
+- パッケージングは setuptools を選択 (maturin は不採用)。maturin は未インストールで、wheel ビルド時に Rust をコンパイルするモデルが「事前ビルドの `.so` を運ぶだけ」の設計と合わない。ビルドコマンドは `python3 -m pip wheel --no-deps --no-build-isolation -w dist .`。バージョンは `0.7.0.dev0` (0.6.0 リリース後の開発版)。
+- 構成: `python/pyproject.toml`、`python/setup.py` (ビルド時に `target/release/libtvjp.so` をパッケージ内にコピー)、`python/MANIFEST.in`、wheel 用 `python/README.md`、パッケージ `python/src/tvjp/` (`__init__.py`、`__main__.py`、`_cli.py`、`libtvjp.so`)。旧 `python/tvjp.py` は `src/tvjp/__init__.py` へ移設した。`tvjp` コンソールスクリプト付き (Rust バイナリがあれば exec し、なければ Python の簡易チェック)。
+- 検証: venv への pip install とスモークテストが全て PASS (`import tvjp` で wheel 同梱の `.so` を使用、チャンネル 1seg 9件・Web 141件、診断情報、コンソールスクリプトの exec 経路とフォールバック経路の両方)。ヘッドレス ABEMA NEWS 再生を確認 (`paused: false`、`readyState: 4`、`currentTime` が進む)。`cargo test --workspace --release` は 72 passed (tvjp) + 2 passed (tv-player)、0 failed。録画 ch27 TS ヘッドレス復号は 424 フレーム。
+- 検証中に見つけた不具合と修正: `python -m tvjp --play` のスモークチェックの JS が `querySelector(video)` と引用符なしで "video is not defined" になり、さらに再生開始直後の1回読みでは `<video>` がまだ無い (None) ため、引用符付きに修正し、再生中になるまで最大60秒ポーリングするようにした。
+- 作業の中断と再開: wheel ビルド直後の結果に対して実行リスクチェックが2回発動し、検証とコミットが止まった。Kimura の go-ahead (2026-12-24 14:59 JST) に基づき再開した。
+- GitHub リリースは作成していない。PyPI への公開もしていない。deb はリビルドしていない。
+
 ## 共有ライブラリ化と Python API (項目3、2026-12-19)
 
 - 2026-12-19 の指示の項目3を 2026-12-24 に実装した。`tvjp` バイナリを薄いラッパーにし、アプリの大部分を共有ライブラリに移して、Python API を付けた。

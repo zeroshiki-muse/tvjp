@@ -165,9 +165,27 @@ ABEMA の編成は頻繁に変わるため、チャンネルが増減したと�
 
 チャンネル一覧の取得、再生の開始・停止、チャンネル更新、診断情報の
 取得を Python から行えます。共有ライブラリ `libtvjp.so` を
-ctypes で呼ぶ純 Python のラッパーです (`python/tvjp.py`)。
+ctypes で呼ぶ純 Python のラッパーです (`python/src/tvjp/__init__.py`)。
 使い方は `SPEC.md` の「共有ライブラリ libtvjp と Python API」を
 参照してください。
+
+pip でもインストールできます (開発版の wheel をリポジトリから
+ビルドします。インストール時のコンパイルは不要です)。
+
+```sh
+cd python
+python3 -m pip wheel --no-deps --no-build-isolation -w dist .
+pip install dist/tvjp-0.7.0.dev0-py3-none-linux_x86_64.whl
+python -m tvjp          # バージョン・チャンネル一覧・診断情報の確認
+python -m tvjp --play abema-news   # ヘッドレス再生の確認
+```
+
+`tvjp` コマンドも使えます。Rust バイナリがインストール済みなら
+そちらを実行し、なければ Python の簡易チェックを行います。
+wheel と deb は共存できます (deb は `/usr/bin/tvjp`、pip は
+`~/.local/bin/tvjp` に入ります)。`pip install --user` と
+`make install` は両方 `~/.local/bin/tvjp` を使うため、後から
+入れた方がそのパスを勝ちます。
 
 ## トラブルシューティング
 

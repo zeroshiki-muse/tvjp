@@ -8,7 +8,7 @@
 # .desktop launcher, icon, channels.toml (plus the CEF runtime when
 # FEATURES includes cef). The binary links the tvjp library statically
 # (rlib) and does NOT need libtvjp.so at run time; the .so is installed
-# for the Python API (python/tvjp.py finds it in $(PREFIX)/lib/tvjp).
+# for the Python API (python/src/tvjp/__init__.py finds it in $(PREFIX)/lib/tvjp).
 #
 # The 1seg demux/decode code lives in the tv-player crate (player/,
 # cdylib). The binary loads libtv_player.so with dlopen only when 1seg

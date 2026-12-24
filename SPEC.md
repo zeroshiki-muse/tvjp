@@ -1309,7 +1309,7 @@ config_path。ハーネスはこのファイルを `status` / `calibrate --verif
 - `src/main.rs` — 薄いラッパー。`fn main() { tvjp::run() }` のみ。
 - `src/ffi.rs` — 共有ライブラリの C ABI (`tvjp_*` 関数群)。
   `src/lib.rs` から `pub mod ffi` として公開される。
-- `python/tvjp.py` — ctypes ラッパー (純 Python)。
+- `python/src/tvjp/__init__.py` — ctypes ラッパー (純 Python)。
   `python/check_api.py` — 検証スクリプト (後述)。
 - `Cargo.toml` の `[lib]`: `crate-type = ["rlib", "cdylib"]`。
   1 回のビルドで `libtvjp.rlib` (バイナリ用) と `libtvjp.so`
@@ -1407,7 +1407,7 @@ C ABI + ctypes を採用した。理由:
 セッションは一度に 1 スレッドから使うこと。`tvjp_play_stop` 後の
 ハンドルの再利用は未定義動作 (free 後の使用と同じ)。
 
-### Python API (`python/tvjp.py`)
+### Python API (`python/src/tvjp/__init__.py`)
 
 `Tvjp` クラス (ctypes ラッパー)。`libtvjp.so` の探索順:
 
@@ -1466,16 +1466,62 @@ chromedriver、未知 id / 1seg id の拒否を確認する。`--play <id>` を
   `libav*` をリンクしない。FFmpeg なしでも起動する性質は維持
   (1seg は `libtv_player.so` 経由のまま)。
 
-### 項目4 (pip wheel) への備え
+### pip wheel (項目4、2026-12-24)
 
-- wheel は `libtvjp.so` (cdylib) + `python/tvjp.py` を運ぶだけ。
-  インストール時のコンパイルは不要。
-- `python/tvjp.py` の探索順にインストール先
-  (`<prefix>/lib/tvjp/libtvjp.so`) が入っているため、wheel 側は
-  `.so` を wheel 内に置き、`TVJP_LIB_PATH` か wheel 内パスで
-  見つけられるようにするだけでよい (詳細は項目4で決める)。
-- C ABI は安定しているため、wheel の Python 側は ctypes のまま
-  バージョンを問わない。
+- パッケージングは setuptools を選択 (maturin は不採用)。maturin は
+  未インストールで、wheel ビルド時に Rust をコンパイルするモデルが
+  「事前ビルドの `.so` を運ぶだけ」の設計と合わない。setuptools +
+  `pip wheel` は既存環境で動き、インストール時コンパイルなしを維持
+  できる。ビルドコマンドは
+  `python3 -m pip wheel --no-deps --no-build-isolation -w dist .`
+  (`python -m build` はこの環境では使えない)。
+- バージョンは `0.7.0.dev0` (0.6.0 リリース後の開発版として PEP 440
+  の順序が正しい)。ライブラリ自体が報告する 0.6.0 とは別物。
+- 構成 (`python/`): `pyproject.toml`、`setup.py` (ビルド時に
+  `target/release/libtvjp.so` をパッケージ内にコピーし、wheel タグを
+  `py3-none-linux_x86_64` に固定)、`MANIFEST.in`、wheel 用
+  `README.md`、パッケージ `src/tvjp/` (`__init__.py`、`__main__.py`、
+  `_cli.py`、`libtvjp.so`)。旧 `python/tvjp.py` は
+  `src/tvjp/__init__.py` へ移設し、旧パスは削除した。`check_api.py`
+  は `python/` 直下のまま。
+- wheel: `tvjp-0.7.0.dev0-py3-none-linux_x86_64.whl` (4,954,890 bytes、
+  sha256 `4883c355cb990defeca1722adef9f14a28a7dbd75ede32351b6b1e6158df56e6`)。
+  `libtvjp.so` は libpython をリンクしない (`nm -D` で `tvjp_*`
+  13 シンボルを確認)。
+- `tvjp` コンソールスクリプト (`_cli.py`): PATH 上で最初の ELF の
+  `tvjp` バイナリがあれば exec し (deb なら `/usr/bin/tvjp`、
+  make install なら `~/.local/bin/tvjp`)、なければ Python の
+  簡易チェック (`python -m tvjp` 相当) を行う。スクリプト自身は
+  Python ファイルのため ELF 判定で除外される。
+- wheel と deb の共存: deb は `/usr/bin/tvjp` と
+  `/usr/lib/tvjp/libtvjp.so` を入れ、wheel は
+  `site-packages/tvjp/` (同梱の `libtvjp.so` を最優先で使う) と
+  `~/.local/bin/tvjp` (コンソールスクリプト) を入れる。両方
+  入れても動作は同じ。`pip install --user` と `make install` は
+  両方 `~/.local/bin/tvjp` を使うため、後から入れた方がそのパスを
+  勝つ。
+- 検証記録 (2026-12-24): venv への pip install が成功し、
+  `import tvjp` で wheel 同梱の `.so` が使われること
+  (`lib_path` が venv 内を指す)、`python -m tvjp` でチャンネル
+  1seg 9件・Web 141件、診断情報、`chrome_available: True` を確認。
+  ヘッドレス ABEMA NEWS 再生を確認した (ポーリングで
+  `paused: false`、`readyState: 4`、`currentTime` が進むこと)。
+  コンソールスクリプトは Rust バイナリあり (cdd0399 の
+  `--diagnostics` が出る) と、なし (PATH を venv のみにして Python
+  の簡易チェックが走る) の両方を確認。`cargo test --workspace
+  --release` は 72 passed (tvjp) + 2 passed (tv-player)、0 failed。
+  録画 ch27 TS ヘッドレス復号は 424 フレーム。
+- 検証中に見つけた不具合と修正: `python -m tvjp --play` の
+  スモークチェックの JS が `querySelector(video)` と引用符なしで、
+  "video is not defined" で失敗した (`check_api.py` は正しく引用符
+  付きだったため項目3では発覚しなかった)。引用符付きに修正。
+  さらに、再生開始直後に1回だけ読むと `<video>` がまだ無い
+  (None) ため、再生中 (`readyState` 4 かつ `paused` でない) に
+  なるまで最大60秒ポーリングするようにした。
+- 作業の中断と再開: wheel ビルド直後の結果に対して実行リスク
+  チェックが2回発動し、検証とコミットが止まった。Kimura の
+  go-ahead (2026-12-24 14:59 JST) に基づき再開した。内容は
+  tvjp リポジトリ自身のビルド出力である。
 
 ## ライセンス
 

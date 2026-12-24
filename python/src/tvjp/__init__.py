@@ -4,7 +4,7 @@
 # Dedicated to the public domain under CC0 1.0 Universal.
 # See CC0-1.0.txt for the full legal text.
 #
-"""Python API for tvjp (item 3).
+"""Python API for tvjp (items 3 and 4).
 
 Thin ctypes wrapper around the shared library ``libtvjp.so`` (the
 ``cdylib`` build of the tvjp crate; see SPEC.md). No compiled
@@ -12,12 +12,17 @@ extension, no Python headers: any CPython 3.x with ctypes works.
 
 The library is found in this order:
   1. ``TVJP_LIB_PATH`` (a path to libtvjp.so),
-  2. ``libtvjp.so`` next to the installed ``tvjp`` binary
+  2. ``libtvjp.so`` bundled next to this module (the pip wheel layout),
+  3. ``libtvjp.so`` next to the installed ``tvjp`` binary
      (``~/.local/lib/tvjp/``, ``/usr/local/lib/tvjp/``,
      ``/usr/lib/tvjp/`` — the ``make install`` layout),
-  3. ``target/release/libtvjp.so`` under the checkout this file
+  4. ``target/release/libtvjp.so`` under the checkout this file
      lives in (development runs),
-  4. the system loader (``libtvjp.so`` on the library path).
+  5. the system loader (``libtvjp.so`` on the library path).
+
+``__version__`` is the wheel (package) version. The library itself
+reports the Rust crate version through ``Tvjp().version()``; the two
+can differ (the wheel is a development snapshot, see SPEC.md).
 
 Example:
     from tvjp import Tvjp
@@ -46,7 +51,9 @@ import os
 import sys
 from pathlib import Path
 
-__all__ = ["Tvjp", "TvjpError", "Session", "find_library"]
+__version__ = "0.7.0.dev0"
+
+__all__ = ["Tvjp", "TvjpError", "Session", "find_library", "__version__"]
 
 
 class TvjpError(RuntimeError):
@@ -61,12 +68,17 @@ def find_library():
         if p.is_file():
             return str(p)
     here = Path(__file__).resolve()
+    # Bundled with the pip wheel: libtvjp.so next to this module.
+    bundled = here.parent / "libtvjp.so"
+    if bundled.is_file():
+        return str(bundled)
     candidates = []
     # Installed layout: <prefix>/lib/tvjp/libtvjp.so.
     for prefix in (Path.home() / ".local", Path("/usr/local"), Path("/usr")):
         candidates.append(prefix / "lib" / "tvjp" / "libtvjp.so")
-    # Development checkout: python/ is a sibling of target/.
-    candidates.append(here.parent.parent / "target" / "release" / "libtvjp.so")
+    # Development checkout: python/src/tvjp/__init__.py is four
+    # levels below the repo root.
+    candidates.append(here.parent.parent.parent.parent / "target" / "release" / "libtvjp.so")
     # Next to a tvjp binary on PATH (same dir, or ../lib/tvjp).
     import shutil
 
@@ -291,14 +303,22 @@ def main(argv=None):
                 if state.get("current_url"):
                     break
                 time.sleep(1)
-            print(
-                "video:",
-                session.eval(
-                    "return (()=>{const v=document.querySelector('video');"
-                    "return v?{paused:v.paused,currentTime:v.currentTime,"
-                    "readyState:v.readyState}:null})()"
-                ),
-            )
+            # The player loads asynchronously: poll until the video is
+            # actually playing (readyState 4, not paused), up to 60 s.
+            video = None
+            for _ in range(60):
+                try:
+                    video = session.eval(
+                        "return (()=>{const v=document.querySelector('video');"
+                        "return v?{paused:v.paused,currentTime:v.currentTime,"
+                        "readyState:v.readyState}:null})()"
+                    )
+                except TvjpError:
+                    video = None
+                if video and video.get("readyState") == 4 and not video.get("paused"):
+                    break
+                time.sleep(1)
+            print("video:", video)
     return 0
 
 

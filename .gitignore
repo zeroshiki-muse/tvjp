@@ -5,3 +5,8 @@ coredump.txt
 __pycache__/
 *.pyc
 deb/
+# pip wheel build outputs (item 4)
+/python/dist/
+/python/build/
+*.egg-info
+/python/src/tvjp/libtvjp.so

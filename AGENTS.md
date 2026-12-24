@@ -41,7 +41,7 @@
   `Cargo.toml` の `[lib]` は `crate-type = ["rlib", "cdylib"]` で、
   バイナリは rlib を静的にリンクする (自己完結。`libtvjp.so` は実行時に
   不要)。`.so` は C ABI (`src/ffi.rs` の `tvjp_*`) と Python API
-  (`python/tvjp.py`、ctypes) 用。`libtv_player.so` (1seg 復号専用) とは
+  (`python/src/tvjp/__init__.py`、ctypes) 用。`libtv_player.so` (1seg 復号専用) とは
   別物。`make install` / deb は両方の `.so` を `$(PREFIX)/lib/tvjp/`
   に入れる。
 - ワンセグ再生部は動的に読み込む `libtv_player.so` (FFmpeg 依存の TS 分離・
@@ -149,7 +149,7 @@
   作らないこと。確認できなかったものは、その旨を報告に書くこと。
 - `CHANGELOG.md` の過去の記述は書き換えないこと (個人情報の除去など、明示的な指示がある場合を除く)。
 - C ABI (`src/ffi.rs` の `tvjp_*`) のシグネチャを変えるときは
-  `python/tvjp.py` も一緒に変えること。返した文字列は呼び出し側が
+  `python/src/tvjp/__init__.py` も一緒に変えること。返した文字列は呼び出し側が
   `tvjp_free_string` で解放する規約。
 - `~/tv-viewer-genre` は残しておくこと (削除しないこと)。
   isdbt-viewer には何もしないこと。

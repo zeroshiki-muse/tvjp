@@ -5,7 +5,7 @@
 // See CC0-1.0.txt for the full legal text.
 //
 //! C ABI for the shared library (`libtvjp.so`, crate-type `cdylib`).
-//! This is the boundary the Python API (ctypes, see `python/tvjp.py`)
+//! This is the boundary the Python API (ctypes, see `python/src/tvjp/__init__.py`)
 //! talks to, and the stable interface for any other language that
 //! wants to drive tvjp without the GUI.
 //!
