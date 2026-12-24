@@ -158,6 +158,10 @@ jobs:
         run: |
           sed -i -E "s/^version = \".*\"/version = \"${GITHUB_REF_NAME#v}\"/" python/pyproject.toml
           grep -m1 '^version' python/pyproject.toml
+      - name: Register wheel build problem matcher
+        # Surfaces cargo / pip / yum errors as run annotations
+        # (job logs are not fetchable via the API).
+        run: echo "::add-matcher::.github/matchers/wheel-build.json"
       - name: Build manylinux wheel
         # NOTE: this action is archived upstream (in favour of
         # PyPA/cibuildwheel), but the v0.7.1-manylinux_2_28_x86_64 tag
@@ -167,7 +171,11 @@ jobs:
         uses: RalfG/python-wheels-manylinux-build@v0.7.1-manylinux_2_28_x86_64
         with:
           python-versions: 'cp311-cp311'
-          system-packages: 'libxkbcommon-devel'
+          # Dev libraries cargo build -p tvjp needs inside the
+          # container (wayland/alsa/fontconfig via pkg-config, X11/GL
+          # for eframe; libssl/libudev are NOT needed - no such
+          # -sys crate in the tvjp tree).
+          system-packages: 'pkgconfig wayland-devel libxkbcommon-devel libX11-devel libxcb-devel libXcursor-devel libXrandr-devel libXi-devel mesa-libGL-devel mesa-libEGL-devel alsa-lib-devel fontconfig-devel freetype-devel'
           pre-build-command: 'curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 && export PATH="$HOME/.cargo/bin:$PATH" && export RUSTFLAGS="--remap-path-prefix=$HOME=/build" && export CFLAGS="-ffile-prefix-map=$HOME=/build -fdebug-prefix-map=$HOME=/build" && export CXXFLAGS="$CFLAGS" && (cd "$GITHUB_WORKSPACE" && cargo build -p tvjp --release --locked)'
           package-path: 'python'
           pip-wheel-args: '-w ./dist --no-deps --no-build-isolation'
