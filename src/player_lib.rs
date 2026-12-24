@@ -93,7 +93,15 @@ extern "C" fn cb_stream_info(
     decoder_len: usize,
 ) {
     let ctx = unsafe { &*(ctx as *const CallbacksCtx) };
-    let _ = ctx.event_tx.send(PlayerEvent::StreamInfo(crate::player::StreamInfo {
+    // Non-blocking like cb_video_frame: the GUI stops draining the
+    // (bounded) event channel while it is inside Player::stop, so a
+    // blocking send here can stall the library's event forwarder past
+    // its 2 s join timeout -- and a detached forwarder is exactly what
+    // crashed the process on a live 1seg -> Web switch. Dropping one
+    // of these control events when the channel is full is harmless:
+    // the GUI is tearing this player down, and ServiceInfo repeats
+    // with the next SDT/EIT anyway.
+    let _ = ctx.event_tx.try_send(PlayerEvent::StreamInfo(crate::player::StreamInfo {
         width,
         height,
         fps,
@@ -155,7 +163,7 @@ extern "C" fn cb_service_info(
     text_len: usize,
 ) {
     let ctx = unsafe { &*(ctx as *const CallbacksCtx) };
-    let _ = ctx.event_tx.send(PlayerEvent::ServiceInfo(crate::player::ServiceInfo {
+    let _ = ctx.event_tx.try_send(PlayerEvent::ServiceInfo(crate::player::ServiceInfo {
         service_id,
         service_name: String::from_utf8_lossy(bytes_or_empty(name, name_len)).into_owned(),
         event_title: String::from_utf8_lossy(bytes_or_empty(title, title_len)).into_owned(),
@@ -165,12 +173,15 @@ extern "C" fn cb_service_info(
 
 extern "C" fn cb_finished(ctx: *mut c_void) {
     let ctx = unsafe { &*(ctx as *const CallbacksCtx) };
-    let _ = ctx.event_tx.send(PlayerEvent::Finished);
+    // Non-blocking (see cb_stream_info): a Finished arriving while
+    // the GUI is inside Player::stop must not stall the forwarder.
+    let _ = ctx.event_tx.try_send(PlayerEvent::Finished);
 }
 
 extern "C" fn cb_error(ctx: *mut c_void, msg: *const u8, msg_len: usize) {
     let ctx = unsafe { &*(ctx as *const CallbacksCtx) };
-    let _ = ctx.event_tx.send(PlayerEvent::Error(
+    // Non-blocking (see cb_stream_info).
+    let _ = ctx.event_tx.try_send(PlayerEvent::Error(
         String::from_utf8_lossy(bytes_or_empty(msg, msg_len)).into_owned(),
     ));
 }
