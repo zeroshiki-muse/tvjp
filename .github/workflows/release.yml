@@ -3,8 +3,10 @@
 # Triggers:
 # - Tag push `v*`: builds the deb + manylinux wheel and creates a GitHub
 #   Release. The tag must match the version in Cargo.toml.
-# - workflow_dispatch: dry_run=true builds only (no release, no PyPI);
-#   publish_pypi=true publishes the wheel to PyPI (manual runs only).
+# - workflow_dispatch: dry_run=true builds only (no release, no PyPI).
+#   PyPI publishing happens only on tag push (when PUBLISH_PYPI=true);
+#   the publish_pypi input has no effect, because publish-pypi needs
+#   the release job, which runs only for tag refs.
 #
 # Runners: ubuntu-26.04 (GitHub-hosted). The deb is built directly on
 # 26.04 so it links the same FFmpeg 8 (.so.62) as the current artifacts.
@@ -14,8 +16,9 @@
 # and needs no change. The release job must then collect one deb
 # artifact per OS (distinct artifact names).
 #
-# PyPI: publishing is gated by the repository variable PUBLISH_PYPI=true
-# (tag pushes) or the publish_pypi dispatch input. The PyPI trusted
+# PyPI: publishing happens only on tag push, gated by the repository
+# variable PUBLISH_PYPI=true. The publish_pypi dispatch input never takes
+# effect (publish-pypi needs the tag-only release job). The PyPI trusted
 # publisher, the `pypi` Environment and the variable are set up outside
 # this workflow (Kimura's job).
 #
