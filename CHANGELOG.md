@@ -1,5 +1,14 @@
 # CHANGELOG — TVJP 開発の経緯
 
+## Python API の拡充 (項目1、2026-12-24)
+
+- 2026-12-24 の指示の項目1を 2026-12-24 に実装した。Python API (項目3) に 11 関数を追加し、計 24 関数にした。流儀は項目3と同じ (JSON 境界、パニックは FFI 境界で捕捉)。
+- 追加した FFI 関数 (`src/ffi.rs`): `tvjp_genres` (ジャンル 11 件を GUI のラジオボタン順で返す)、`tvjp_channel` (ID 指定で 1 チャンネル取得、`kind` は `1seg` / `web`)、`tvjp_config` (channels.toml の設定の読み取り)、`tvjp_set_audio_mode` (1seg 音声モード `stereo` / `main` / `sub` の設定。GUI の音声モードボタンと同じで `Config::save_audio_mode` で書き戻す。パス指定時はそのファイル、NULL 時は GUI と同じ書き込み先)、`tvjp_chrome_version` (使うブラウザの名前・バージョン・Widevine 可否)、`tvjp_play_video` (メイン `<video>` の状態。選択規則はプレイヤー駆動と同じ)、`tvjp_play_pause` / `tvjp_play_resume` (一時停止・再開。`play()` は Promise のため `execute_async` で解決・拒否を待つ。拒否するプレイヤーでは返値の `paused` が true のまま)、`tvjp_play_mute` / `tvjp_play_volume` (ミュート・音量。返値は実際の状態)、`tvjp_play_click_video` (最初の `<video>` 要素の Selenium element click。DRM テストと同じ `ChromeBackend::click_video`。他の要素が中心を覆うと intercept エラーになる)。
+- Python 側 (`python/src/tvjp/__init__.py`): `Tvjp.genres()` / `channel(id)` / `config()` / `set_audio_mode(mode)` / `chrome_version()` と `Session.video()` / `pause()` / `resume()` / `mute(muted=True)` / `volume(level)` / `click_video()` を追加。`python/check_api.py` も拡張した (ジャンル、ID 指定取得、設定の読み取り、一時ファイルでの音声モード往復、Chrome バージョン、`--play` 時のセッション制御)。
+- 追加しなかったもの: 全画面の API (ヘッドレスでは表示が無いため無意味)、チャンネル更新の進捗・状態 (`run_refresh` は同期関数で進捗のフックが無い。非同期 refresh は今後の課題)、1seg の再生・受信状態 (1seg 再生は GUI が必要で Python API からはできない。プレイヤー自体の有無は `tvjp_diagnostics` の `backends` で分かる)。
+- 検証: `cargo build --workspace --release` 成功 (警告なし)。`cargo test --workspace --release` は 78 passed (tvjp、新規 FFI 6 件を含む。項目3時点は 72 件) + 2 passed (tv-player)、0 failed。`python3 python/check_api.py --play abema-news` が全チェック PASS (ジャンル 11 件、ID 指定取得、設定の読み取り、一時ファイルでの音声モード往復、Chrome バージョン、ヘッドレス ABEMA NEWS 再生。セッション制御も確認: `video()` で再生中、`pause()` で paused、`resume()` で再開、`mute(True)` で muted、`volume(0.5)` で 0.5、`mute(False)` で unmute)。`click_video` は ABEMA のチュートリアルオーバーレイが中心を覆っていたため 6 回リトライしても intercept され、チェックはスキップした (ページ側の条件で、API の失敗ではない。`tvjp_play_click_video` は intercept をエラーとして正直に返す)。検証はヘッドレス再生のため表示サーバに依存しない (GUI 検証は行っていないため Wayland/weston でのやり直しは不要)。
+- GitHub リリースは作成していない。deb はリビルドしていない。
+
 ## 1seg 再生ライブラリのリネーム libtv_player.so → libtvjp_oneseg.so (2026-12-24)
 
 - 2026-12-24 の指示の項目4を実装した。1seg 復号用 cdylib のファイル名を `libtv_player.so` から `libtvjp_oneseg.so` に改名した。

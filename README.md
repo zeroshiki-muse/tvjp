@@ -163,10 +163,12 @@ ABEMA の編成は頻繁に変わるため、チャンネルが増減したと�
 ### Python API
 
 チャンネル一覧の取得、再生の開始・停止、チャンネル更新、診断情報の
-取得を Python から行えます。共有ライブラリ `libtvjp.so` を
-ctypes で呼ぶ純 Python のラッパーです (`python/src/tvjp/__init__.py`)。
-使い方は `SPEC.md` の「共有ライブラリ libtvjp と Python API」を
-参照してください。
+取得を Python から行えます。ジャンル一覧、ID 指定でのチャンネル取得、
+設定の読み取り、音声モードの設定、ブラウザのバージョン確認、再生中の
+一時停止・再開・ミュート・音量・動画クリックもできます。共有ライブラリ
+`libtvjp.so` を ctypes で呼ぶ純 Python のラッパーです
+(`python/src/tvjp/__init__.py`)。使い方は `SPEC.md` の「共有ライブラリ
+libtvjp と Python API」を参照してください。
 
 pip でもインストールできます (開発版の wheel をリポジトリから
 ビルドします。インストール時のコンパイルは不要です)。

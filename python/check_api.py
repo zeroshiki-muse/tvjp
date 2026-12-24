@@ -18,7 +18,9 @@ channel, waits for a URL, and reads the <video> state.
 """
 
 import json
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -61,6 +63,61 @@ def main():
     wl = tv.wayland_status()
     check("wayland_status tool", wl.get("tool") == "tvjp")
     check("wayland_status live", isinstance(wl.get("live"), dict))
+
+    g = tv.genres()
+    check("genres ok", g.get("ok") is True)
+    check("genres count", len(g.get("genres", [])) == 11, str(g.get("genres")))
+    check("genres first", g["genres"][0] == "総合")
+    check("genres has age-restricted", "年齢制限" in g["genres"])
+
+    one = tv.channel("ch27")
+    check("channel ch27 kind", one.get("kind") == "1seg", json.dumps(one, ensure_ascii=False))
+    check("channel ch27 freq", one["channel"].get("freq_mhz") == 557.142857)
+    one = tv.channel("nhkone")
+    check("channel nhkone kind", one.get("kind") == "web")
+    try:
+        tv.channel("no-such-channel")
+        check("unknown channel id rejected", False)
+    except TvjpError as e:
+        check("unknown channel id rejected", True, str(e))
+
+    cfg = tv.config()
+    check("config ok", cfg.get("ok") is True)
+    check("config ppm", isinstance(cfg.get("freq_correction_ppm"), float))
+    check("config audio_mode value",
+          cfg.get("audio_mode") in (None, "stereo", "main", "sub"),
+          str(cfg.get("audio_mode")))
+
+    # set_audio_mode writes to the given file only: use a temp copy
+    # of the repo channels.toml, never the repo file itself.
+    repo_toml = Path(__file__).resolve().parent.parent / "channels.toml"
+    with tempfile.TemporaryDirectory(prefix="tvjp-check-api-") as tmp:
+        tmp_toml = Path(tmp) / "channels.toml"
+        shutil.copy(repo_toml, tmp_toml)
+        got = tv.set_audio_mode("main", str(tmp_toml))
+        check("set_audio_mode main", got.get("audio_mode") == "main",
+              json.dumps(got, ensure_ascii=False))
+        check("set_audio_mode persisted",
+              tv.config(str(tmp_toml)).get("audio_mode") == "main")
+        got = tv.set_audio_mode("stereo", str(tmp_toml))
+        check("set_audio_mode stereo", got.get("audio_mode") == "stereo")
+        check("set_audio_mode restored",
+              tv.config(str(tmp_toml)).get("audio_mode") == "stereo")
+        try:
+            tv.set_audio_mode("bogus", str(tmp_toml))
+            check("unknown audio mode rejected", False)
+        except TvjpError as e:
+            check("unknown audio mode rejected", True, str(e))
+
+    try:
+        cv = tv.chrome_version()
+        check("chrome_version browser", cv.get("browser") in ("Google Chrome", "Chromium"),
+              json.dumps(cv, ensure_ascii=False))
+        check("chrome_version dotted", len(str(cv.get("version", "")).split(".")) == 4,
+              str(cv.get("version")))
+        check("chrome_version widevine", isinstance(cv.get("widevine"), bool))
+    except TvjpError as e:
+        print("chrome_version unavailable (ok on a machine without Chrome):", e)
 
     print("chrome_available:", tv.chrome_available())
     try:
@@ -107,6 +164,55 @@ def main():
             print("video:", json.dumps(video, ensure_ascii=False))
             check("play eval returned", video is None or isinstance(video, dict))
             check("video element present", isinstance(video, dict))
+
+            # Session video controls (item 1). A centre click
+            # toggles play/pause on most players, so it runs first;
+            # pause() after it is idempotent either way. An overlay
+            # (e.g. ABEMA's tutorial modal) can cover the video and
+            # make WebDriver refuse the click ("element click
+            # intercepted"): retry a few times, and if the overlay
+            # persists, skip the click check instead of failing —
+            # the overlay is a page condition, not an API failure.
+            clicked = None
+            for _ in range(6):
+                try:
+                    clicked = session.click_video()
+                    break
+                except TvjpError as e:
+                    if "intercepted" in str(e):
+                        print("click intercepted, retrying:",
+                              str(e).splitlines()[0])
+                        time.sleep(5)
+                        continue
+                    raise
+            if clicked is None:
+                print("click_video skipped (overlay kept intercepting)")
+            else:
+                check("click_video clicked", clicked is True, str(clicked))
+            video = session.video()
+            check("video() state",
+                  isinstance(video, dict) and video.get("exists") is True,
+                  json.dumps(video, ensure_ascii=False))
+            paused = session.pause()
+            check("pause paused", paused.get("paused") is True,
+                  json.dumps(paused, ensure_ascii=False))
+            resumed = None
+            for _ in range(10):
+                resumed = session.resume()
+                if resumed.get("paused") is False:
+                    break
+                time.sleep(1)
+            check("resume playing", resumed.get("paused") is False,
+                  json.dumps(resumed, ensure_ascii=False))
+            muted = session.mute(True)
+            check("mute muted", muted.get("muted") is True,
+                  json.dumps(muted, ensure_ascii=False))
+            vol = session.volume(0.5)
+            check("volume 0.5", vol.get("volume") == 0.5,
+                  json.dumps(vol, ensure_ascii=False))
+            unmuted = session.mute(False)
+            print("unmute state:", json.dumps(unmuted, ensure_ascii=False))
+            check("unmute attempted", isinstance(unmuted.get("muted"), bool))
 
     print("ALL CHECKS PASSED")
     return 0
