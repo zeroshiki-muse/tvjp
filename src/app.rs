@@ -1658,11 +1658,24 @@ impl ViewerApp {
             mods |= 8;
         }
         server.set_modifiers(mods);
+        // Chrome -> host clipboard: when Chrome set a selection,
+        // the server read its text; put it on the host clipboard
+        // so other apps can paste it. (Only non-empty text: an
+        // empty selection must not clobber the host clipboard.)
+        if let Some(text) = server.take_selection_text() {
+            if !text.is_empty() {
+                ui.ctx().copy_text(text);
+            }
+        }
         if let Some(pos) = hover_pos {
             if rect.contains(pos) {
                 let x = (pos.x - rect.min.x) as f64 / rect.width() as f64 * sw as f64;
                 let y = (pos.y - rect.min.y) as f64 / rect.height() as f64 * sh as f64;
                 server.pointer_motion(x, y);
+                // Host cursor follows Chrome's requested shape
+                // (cursor-shape-v1): an I-beam over text fields,
+                // a hand over links, and so on.
+                ui.ctx().set_cursor_icon(server.cursor_shape());
                 if prim_pressed {
                     server.pointer_button(0x110, true);
                 }
@@ -1700,20 +1713,129 @@ impl ViewerApp {
                 server.pointer_leave();
             }
         }
+        // Whether the pointer is over the web tile: clipboard
+        // shortcuts only go to Chrome then (a Ctrl+C pressed
+        // while another panel has focus must not copy Chrome's
+        // selection, and a Ctrl+V must not paste into it).
+        let over_tile = hover_pos.map(|p| rect.contains(p)).unwrap_or(false);
         for ev in key_events {
-            if let egui::Event::Key { key, pressed, .. } = ev {
-                // F11 is the app's own fullscreen toggle (see
-                // logic()): never forward it to Chrome, or
-                // Chrome's toplevel fullscreen inside the
-                // embedded Wayland server would toggle too and
-                // the two would fight.
-                if !key_forwarded_to_chrome(key) {
-                    continue;
+            match ev {
+                egui::Event::Key { key, pressed, .. } => {
+                    // F11 is the app's own fullscreen toggle (see
+                    // logic()): never forward it to Chrome, or
+                    // Chrome's toplevel fullscreen inside the
+                    // embedded Wayland server would toggle too and
+                    // the two would fight.
+                    if !key_forwarded_to_chrome(key) {
+                        continue;
+                    }
+                    if let Some(code) = crate::wayland_embed::keycode_for_egui_key(key) {
+                        server.key(code, pressed);
+                    }
                 }
-                if let Some(code) = crate::wayland_embed::keycode_for_egui_key(key) {
-                    server.key(code, pressed);
+                // egui-winit swallows Ctrl+C/X/V: it turns them
+                // into Copy/Cut/Paste events and never emits the
+                // Key event, so without this Chrome would never
+                // see the shortcut. Re-issue the keypress to
+                // Chrome (press here; the release arrives as a
+                // normal Key event). Paste carries the host
+                // clipboard text (already read by egui-winit via
+                // arboard): offer it to Chrome first, so the
+                // pasted text is there when Chrome handles the
+                // key.
+                egui::Event::Copy if over_tile => {
+                    server.key(46, true);
                 }
+                egui::Event::Cut if over_tile => {
+                    server.key(45, true);
+                }
+                egui::Event::Paste(text) if over_tile => {
+                    server.set_host_clipboard(text);
+                    server.key(47, true);
+                }
+                // Host IME events (winit forwards them from the
+                // host input method once the IME is enabled, see
+                // below): forward preedit/commit to Chrome's
+                // text input. Keys the IME consumed are not
+                // emitted by winit, so no romaji double-input
+                // reaches Chrome.
+                egui::Event::Ime(ime) => {
+                    use egui::ImeEvent;
+                    match ime {
+                        ImeEvent::Preedit { text, active_range_chars } => {
+                            let (begin, end) = match active_range_chars {
+                                Some(r) => (
+                                    text.chars()
+                                        .take(r.start)
+                                        .map(|c| c.len_utf8())
+                                        .sum::<usize>()
+                                        as i32,
+                                    text.chars()
+                                        .take(r.end)
+                                        .map(|c| c.len_utf8())
+                                        .sum::<usize>()
+                                        as i32,
+                                ),
+                                // No cursor in the preedit: hide
+                                // it (text-input-v3: -1, -1).
+                                None => (-1, -1),
+                            };
+                            server.ime_preedit(text, begin, end);
+                        }
+                        ImeEvent::Commit(text) => server.ime_commit(text),
+                        ImeEvent::DeleteSurrounding { before_chars, after_chars } => {
+                            server.ime_delete_surrounding(
+                                before_chars as u32,
+                                after_chars as u32,
+                            );
+                        }
+                        // Enabled/Disabled are deprecated in egui
+                        // and carry nothing the bridge needs.
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
+        }
+        // Host IME: when Chrome has a text input enabled, ask
+        // egui-winit to enable the host IME for the tvjp window
+        // (winit forwards to the host compositor's input method,
+        // e.g. IBus/Mozc, via zwp_text_input_v3), and point it at
+        // the Chrome field's cursor rectangle (mapped from surface
+        // pixels to tile points). Host preedit/commit arrive as
+        // egui::Event::Ime (handled above). The output must be set
+        // every frame while the text input is active: it is
+        // per-frame state, and clearing it disables the host IME.
+        let (ime_active, ime_rect, ime_password) = server.text_input_state();
+        if ime_active {
+            let (sw, sh) = (self.web_size.0 as f32, self.web_size.1 as f32);
+            let cursor_rect = if sw > 0.0 && sh > 0.0 {
+                egui::Rect::from_min_size(
+                    egui::pos2(
+                        rect.min.x + (ime_rect.0 as f32 / sw) * rect.width(),
+                        rect.min.y + (ime_rect.1 as f32 / sh) * rect.height(),
+                    ),
+                    egui::vec2(
+                        ((ime_rect.2.max(1)) as f32 / sw) * rect.width(),
+                        ((ime_rect.3.max(1)) as f32 / sh) * rect.height(),
+                    ),
+                )
+            } else {
+                rect
+            };
+            let purpose = if ime_password {
+                egui::IMEPurpose::Password
+            } else {
+                egui::IMEPurpose::Normal
+            };
+            ui.ctx().output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput {
+                    purpose,
+                    rect,
+                    cursor_rect,
+                    should_interrupt_composition: false,
+                });
+            });
         }
     }
 

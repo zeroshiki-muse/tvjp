@@ -26,7 +26,14 @@
 //!
 //! Protocols offered (the minimum Chrome needs): wl_compositor,
 //! wl_shm, wl_output, wl_seat (pointer + keyboard), xdg_shell,
-//! wl_subcompositor, wl_data_device_manager (stub),
+//! wl_subcompositor, wl_data_device_manager (clipboard: Chrome can
+//! set a selection and receive a host-clipboard offer),
+//! wp_cursor_shape_manager_v1 (cursor-shape-v1: Chrome's requested
+//! cursor shape is reported to the GUI, which sets the host window
+//! cursor), zwp_text_input_manager_v3 (text-input-v3: host IME
+//! preedit/commit is forwarded to Chrome, and Chrome's surrounding
+//! text / cursor rectangle is reported to the GUI so it can enable
+//! the host IME at the right place),
 //! zxdg_decoration_manager_v1 (server-side mode, so Chrome draws no
 //! client-side decorations even outside fullscreen — without it,
 //! leaving fullscreen makes Chrome draw its own titlebar and the
@@ -37,6 +44,24 @@
 //! machine. A 24x24 cursor surface and other non-toplevel surfaces
 //! never become frames: only the toplevel surface (and its
 //! subsurfaces, blitted onto it) is published.
+//!
+//! Clipboard bridge: the server side above is only half of it.
+//! Chrome -> host: the GUI polls `take_selection_text()` and puts
+//! the text on the host clipboard (`ctx.copy_text`). Host ->
+//! Chrome: the GUI feeds host clipboard text with
+//! `set_host_clipboard()` (from an egui Paste event); the server
+//! then offers it to Chrome as a wl_data_offer + selection.
+//! Drag-and-drop is out of scope: wl_data_device StartDrag is
+//! ignored.
+//!
+//! IME bridge: same split. Server side (this module) implements
+//! text-input-v3; the GUI enables the host IME (winit forwards to
+//! the host compositor's input method, e.g. IBus/Mozc) when
+//! `text_input_state()` reports an active text input, and forwards
+//! egui Ime events with `ime_preedit()` / `ime_commit()` /
+//! `ime_delete_surrounding()`. The host IME only receives keys
+//! while it is enabled: winit does not emit key events the IME
+//! consumed, so no romaji double-input reaches Chrome.
 //!
 //! The server runs on its own thread; the GUI polls
 //! `latest_frame(serial)` and uploads new frames to the `web`
@@ -49,10 +74,21 @@
 //! Compiled only with the `wayland` feature (opt-in, like `cef` /
 //! `servo`): `cargo build --features wayland`.
 use std::collections::HashMap;
-use std::os::unix::io::OwnedFd;
+use std::os::unix::io::{BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
+use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use wayland_protocols::wp::cursor_shape::v1::server::{
+    wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
+};
+use wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+use wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ZwpTextInputV3;
+use wayland_protocols::wp::text_input::zv3::server::{
+    zwp_text_input_manager_v3, zwp_text_input_v3,
+};
 
 use wayland_protocols::xdg::decoration::zv1::server::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
 use wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
@@ -68,6 +104,7 @@ use wayland_server::protocol::wl_callback::WlCallback;
 use wayland_server::protocol::wl_compositor::WlCompositor;
 use wayland_server::protocol::wl_data_device::WlDataDevice;
 use wayland_server::protocol::wl_data_device_manager::WlDataDeviceManager;
+use wayland_server::protocol::wl_data_offer::WlDataOffer;
 use wayland_server::protocol::wl_data_source::WlDataSource;
 use wayland_server::protocol::wl_keyboard::WlKeyboard;
 use wayland_server::protocol::wl_output::WlOutput;
@@ -113,6 +150,25 @@ struct Shared {
     /// toplevel's state, for the probe: it shows whether an F11 key
     /// actually toggled fullscreen).
     fullscreen: bool,
+    /// Cursor shape Chrome last requested (cursor-shape-v1
+    /// SetShape, or Default after a wl_pointer.set_cursor(NULL)).
+    /// The GUI applies it to the host window while the pointer is
+    /// over the web tile.
+    cursor_shape: eframe::egui::CursorIcon,
+    /// Text Chrome last copied (read from its wl_data_source).
+    /// The GUI drains it with `take_selection_text()` and puts it
+    /// on the host clipboard. `None` = nothing new since the last
+    /// drain.
+    selection_text: Option<String>,
+    /// Text-input-v3 state, for the GUI's host-IME bridge: whether
+    /// Chrome has a text input enabled, the cursor rectangle Chrome
+    /// reported (surface pixels), and whether the field is a
+    /// password field. `text_input_surrounding` is the surrounding
+    /// text Chrome reported (truncated, diagnostics only).
+    text_input_active: bool,
+    text_input_rect: (i32, i32, i32, i32),
+    text_input_password: bool,
+    text_input_surrounding: String,
 }
 
 pub enum InputEvent {
@@ -124,6 +180,19 @@ pub enum InputEvent {
     PointerLeave,
     Key { keycode: u32, pressed: bool },
     Resize { width: u32, height: u32 },
+    /// Host clipboard text (from an egui Paste event in the GUI):
+    /// offer it to Chrome as the selection, so its next Ctrl+V
+    /// pastes this text.
+    HostClipboard(String),
+    /// Host IME preedit: forward to Chrome's text input as
+    /// preedit_string + done. `cursor_begin` / `cursor_end` are
+    /// byte offsets into `text` (-1 = no cursor).
+    ImePreedit { text: String, cursor_begin: i32, cursor_end: i32 },
+    /// Host IME commit: forward as commit_string + done.
+    ImeCommit(String),
+    /// Host IME surrounding-text deletion (chars, converted to
+    /// bytes by the server): delete_surrounding_text + done.
+    ImeDeleteSurrounding { before_chars: u32, after_chars: u32 },
 }
 
 pub struct EmbeddedServer {
@@ -247,6 +316,54 @@ impl EmbeddedServer {
     pub fn set_size(&self, width: u32, height: u32) {
         let _ = self.input_tx.send(InputEvent::Resize { width, height });
     }
+
+    /// Cursor shape Chrome last requested (cursor-shape-v1).
+    /// The GUI applies it to the host window while the pointer is
+    /// over the web tile.
+    pub fn cursor_shape(&self) -> eframe::egui::CursorIcon {
+        self.shared.lock().unwrap().cursor_shape
+    }
+
+    /// Drain text Chrome copied (if any) since the last call.
+    /// The GUI puts it on the host clipboard.
+    pub fn take_selection_text(&self) -> Option<String> {
+        self.shared.lock().unwrap().selection_text.take()
+    }
+
+    /// Peek at the last text Chrome copied, without draining it
+    /// (probe only).
+    #[cfg(test)]
+    pub fn selection_text(&self) -> Option<String> {
+        self.shared.lock().unwrap().selection_text.clone()
+    }
+
+    /// Text-input-v3 state for the GUI's host-IME bridge:
+    /// (active, cursor rectangle in surface pixels, password field).
+    pub fn text_input_state(&self) -> (bool, (i32, i32, i32, i32), bool) {
+        let s = self.shared.lock().unwrap();
+        (s.text_input_active, s.text_input_rect, s.text_input_password)
+    }
+
+    /// Offer host clipboard text to Chrome as the selection (see
+    /// `InputEvent::HostClipboard`).
+    pub fn set_host_clipboard(&self, text: String) {
+        let _ = self.input_tx.send(InputEvent::HostClipboard(text));
+    }
+
+    /// Forward a host IME preedit to Chrome's text input.
+    pub fn ime_preedit(&self, text: String, cursor_begin: i32, cursor_end: i32) {
+        let _ = self.input_tx.send(InputEvent::ImePreedit { text, cursor_begin, cursor_end });
+    }
+
+    /// Forward a host IME commit to Chrome's text input.
+    pub fn ime_commit(&self, text: String) {
+        let _ = self.input_tx.send(InputEvent::ImeCommit(text));
+    }
+
+    /// Forward a host IME surrounding-text deletion to Chrome.
+    pub fn ime_delete_surrounding(&self, before_chars: u32, after_chars: u32) {
+        let _ = self.input_tx.send(InputEvent::ImeDeleteSurrounding { before_chars, after_chars });
+    }
 }
 
 impl Drop for EmbeddedServer {
@@ -304,6 +421,42 @@ struct PoolInfo {
     destroyed: bool,
 }
 
+/// A wl_data_source Chrome created (a copy source): the mime types
+/// it offered, so the server can read its selection.
+struct DataSourceState {
+    resource: WlDataSource,
+    mime_types: Vec<String>,
+}
+
+/// An in-progress read of Chrome's selection: the server asked the
+/// source to write into a pipe (`WlDataSource::send`); bytes are
+/// drained without blocking the server loop, and EOF completes the
+/// read into `Shared::selection_text`.
+struct SelectionRead {
+    fd: OwnedFd,
+    buf: Vec<u8>,
+    deadline: Instant,
+}
+
+/// A zwp_text_input_v3 object Chrome created for the seat.
+struct TextInputEntry {
+    resource: ZwpTextInputV3,
+    client: ClientId,
+    /// Chrome sent enable (a text field is focused).
+    enabled: bool,
+    /// Whether the compositor already sent enter for this object.
+    entered: bool,
+    /// Content purpose was password.
+    password: bool,
+    /// Last cursor rectangle Chrome reported (surface pixels).
+    rect: (i32, i32, i32, i32),
+    /// Last surrounding text Chrome reported (truncated).
+    surrounding: String,
+    /// Cursor / anchor byte offsets into `surrounding`.
+    cursor: i32,
+    anchor: i32,
+}
+
 struct ToplevelState {
     wl_surface: ObjectId,
     xdg_surface: XdgSurface,
@@ -317,6 +470,9 @@ struct ToplevelState {
 struct CompositorState {
     shared: Arc<Mutex<Shared>>,
     input_rx: std::sync::mpsc::Receiver<InputEvent>,
+    /// Display handle, kept so the server can create wl_data_offer
+    /// objects for the host clipboard (Client::create_resource).
+    dh: DisplayHandle,
     start: Instant,
     serial: u32,
     surfaces: HashMap<ObjectId, SurfaceState>,
@@ -345,6 +501,26 @@ struct CompositorState {
     subsurface_to_surface: HashMap<ObjectId, ObjectId>,
     keymap: Option<String>,
     keymap_fd: Option<OwnedFd>,
+    /// wl_data_device per client (Chrome's only).
+    data_devices: HashMap<ClientId, WlDataDevice>,
+    /// wl_data_source objects Chrome created (copy sources).
+    data_sources: HashMap<ObjectId, DataSourceState>,
+    /// The source currently owning the selection (Chrome's copy).
+    selection_source: Option<ObjectId>,
+    /// In-progress read of the selection source's data.
+    selection_read: Option<SelectionRead>,
+    /// Host clipboard text the GUI last fed in (Paste event).
+    host_clipboard: Option<String>,
+    /// Host clipboard text already offered to Chrome (to avoid
+    /// re-offering the same text on every server loop iteration).
+    host_offered: Option<String>,
+    /// wl_data_offer objects the server created for the host
+    /// clipboard (keyed by object id; removed on destroy).
+    offers: HashMap<ObjectId, WlDataOffer>,
+    /// wp_cursor_shape_device_v1 per client.
+    cursor_devices: HashMap<ClientId, WpCursorShapeDeviceV1>,
+    /// zwp_text_input_v3 objects Chrome created.
+    text_inputs: HashMap<ObjectId, TextInputEntry>,
 }
 
 fn mmap_shm(fd: &OwnedFd, size: i32) -> Option<(usize, usize)> {
@@ -406,6 +582,8 @@ fn run_server(
     dh.create_global::<CompositorState, ZxdgDecorationManagerV1, ()>(1, ());
     dh.create_global::<CompositorState, WlSubcompositor, ()>(1, ());
     dh.create_global::<CompositorState, WlDataDeviceManager, ()>(3, ());
+    dh.create_global::<CompositorState, WpCursorShapeManagerV1, ()>(1, ());
+    dh.create_global::<CompositorState, ZwpTextInputManagerV3, ()>(1, ());
     let socket_name = format!("tvjp-wayland-{}", std::process::id());
     let socket = ListeningSocket::bind(&socket_name)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e:?}")))?;
@@ -413,6 +591,7 @@ fn run_server(
     let mut state = CompositorState {
         shared: shared.clone(),
         input_rx,
+        dh: dh.clone(),
         start: Instant::now(),
         serial: 0,
         surfaces: HashMap::new(),
@@ -434,6 +613,15 @@ fn run_server(
         subsurface_to_surface: HashMap::new(),
         keymap: None,
         keymap_fd: None,
+        data_devices: HashMap::new(),
+        data_sources: HashMap::new(),
+        selection_source: None,
+        selection_read: None,
+        host_clipboard: None,
+        host_offered: None,
+        offers: HashMap::new(),
+        cursor_devices: HashMap::new(),
+        text_inputs: HashMap::new(),
     };
     loop {
         while let Some(stream) = socket.accept()? {
@@ -447,6 +635,8 @@ fn run_server(
         state.maybe_configure();
         display.dispatch_clients(&mut state)?;
         display.flush_clients()?;
+        state.pump_selection_read();
+        state.maybe_offer_host_clipboard();
         if stop.load(Ordering::SeqCst) {
             break;
         }
@@ -689,6 +879,267 @@ fn blit_rgba(dst: &mut Frame, src: &Frame, ox: i32, oy: i32) {
     }
 }
 
+/// Map a cursor-shape-v1 shape to the host cursor icon the GUI sets
+/// on its window. Directional resizes map to egui's one-direction
+/// icons (ResizeEast/North/...); the two-direction shapes map to
+/// the diagonal/horizontal/vertical icons.
+fn cursor_icon_for_shape(shape: WEnum<wp_cursor_shape_device_v1::Shape>) -> eframe::egui::CursorIcon {
+    use eframe::egui::CursorIcon as C;
+    use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::Shape;
+    match shape {
+        WEnum::Value(Shape::Default) => C::Default,
+        WEnum::Value(Shape::ContextMenu) => C::ContextMenu,
+        WEnum::Value(Shape::Help) => C::Help,
+        WEnum::Value(Shape::Pointer) => C::PointingHand,
+        WEnum::Value(Shape::Progress) => C::Progress,
+        WEnum::Value(Shape::Wait) => C::Wait,
+        WEnum::Value(Shape::Cell) => C::Cell,
+        WEnum::Value(Shape::Crosshair) => C::Crosshair,
+        WEnum::Value(Shape::Text) => C::Text,
+        WEnum::Value(Shape::VerticalText) => C::VerticalText,
+        WEnum::Value(Shape::Alias) => C::Alias,
+        WEnum::Value(Shape::Copy) => C::Copy,
+        WEnum::Value(Shape::Move) => C::Move,
+        WEnum::Value(Shape::NoDrop) => C::NoDrop,
+        WEnum::Value(Shape::NotAllowed) => C::NotAllowed,
+        WEnum::Value(Shape::Grab) => C::Grab,
+        WEnum::Value(Shape::Grabbing) => C::Grabbing,
+        WEnum::Value(Shape::EResize) => C::ResizeEast,
+        WEnum::Value(Shape::NResize) => C::ResizeNorth,
+        WEnum::Value(Shape::NeResize) => C::ResizeNorthEast,
+        WEnum::Value(Shape::NwResize) => C::ResizeNorthWest,
+        WEnum::Value(Shape::SResize) => C::ResizeSouth,
+        WEnum::Value(Shape::SeResize) => C::ResizeSouthEast,
+        WEnum::Value(Shape::SwResize) => C::ResizeSouthWest,
+        WEnum::Value(Shape::WResize) => C::ResizeWest,
+        WEnum::Value(Shape::EwResize) => C::ResizeHorizontal,
+        WEnum::Value(Shape::NsResize) => C::ResizeVertical,
+        WEnum::Value(Shape::NeswResize) => C::ResizeNeSw,
+        WEnum::Value(Shape::NwseResize) => C::ResizeNwSe,
+        WEnum::Value(Shape::ColResize) => C::ResizeColumn,
+        WEnum::Value(Shape::RowResize) => C::ResizeRow,
+        WEnum::Value(Shape::AllScroll) => C::AllScroll,
+        WEnum::Value(Shape::ZoomIn) => C::ZoomIn,
+        WEnum::Value(Shape::ZoomOut) => C::ZoomOut,
+        _ => C::Default,
+    }
+}
+
+/// Convert a char count around `cursor_byte` in `text` to a byte
+/// count (text-input-v3 counts bytes; egui counts chars).
+fn surrounding_bytes(text: &str, cursor_byte: i32, nchars: u32, before: bool) -> u32 {
+    let cursor_byte = cursor_byte.max(0) as usize;
+    if before {
+        let s = text.get(..cursor_byte.min(text.len())).unwrap_or(text);
+        s.chars().rev().take(nchars as usize).map(|c| c.len_utf8()).sum::<usize>() as u32
+    } else {
+        let s = text.get(cursor_byte.min(text.len())..).unwrap_or("");
+        s.chars().take(nchars as usize).map(|c| c.len_utf8()).sum::<usize>() as u32
+    }
+}
+
+impl CompositorState {
+    /// Mime types the server offers for host clipboard text, in
+    /// preference order. Chrome asks for text/plain (or the
+    /// charset variant) when pasting.
+    const CLIPBOARD_MIMES: [&'static str; 4] =
+        ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING"];
+
+    /// Ask Chrome's selection source to write its data into a pipe
+    /// and read it without blocking (see `pump_selection_read`).
+    /// Any previous pending read is abandoned.
+    fn start_selection_read(&mut self, source_id: &ObjectId) {
+        self.selection_read = None;
+        let Some(src) = self.data_sources.get(source_id) else { return };
+        let mime = Self::CLIPBOARD_MIMES
+            .iter()
+            .find(|m| src.mime_types.iter().any(|t| t == *m))
+            .map(|m| m.to_string())
+            .or_else(|| src.mime_types.iter().find(|t| t.starts_with("text/")).cloned());
+        let Some(mime) = mime else {
+            log::debug!("[wl] selection source offers no text mime: {:?}", src.mime_types);
+            return;
+        };
+        let mut fds = [0i32; 2];
+        let rc =
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        if rc != 0 {
+            log::warn!("[wl] selection pipe failed: {}", std::io::Error::last_os_error());
+            return;
+        }
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { BorrowedFd::borrow_raw(fds[1]) };
+        src.resource.send(mime.clone(), write_fd);
+        unsafe { libc::close(fds[1]) };
+        log::debug!("[wl] selection read started mime={mime}");
+        self.selection_read = Some(SelectionRead {
+            fd: read_fd,
+            buf: Vec::new(),
+            deadline: Instant::now() + Duration::from_secs(2),
+        });
+    }
+
+    /// Drain the pending selection read (non-blocking). EOF
+    /// completes it: the text lands in `Shared::selection_text`
+    /// for the GUI to put on the host clipboard.
+    fn pump_selection_read(&mut self) {
+        let Some(mut read) = self.selection_read.take() else { return };
+        use std::os::unix::io::AsRawFd;
+        let mut chunk = [0u8; 4096];
+        let mut done = false;
+        loop {
+            let n = unsafe {
+                libc::read(
+                    read.fd.as_raw_fd(),
+                    chunk.as_mut_ptr() as *mut libc::c_void,
+                    chunk.len(),
+                )
+            };
+            if n > 0 {
+                read.buf.extend_from_slice(&chunk[..n as usize]);
+            } else if n == 0 {
+                done = true;
+                break;
+            } else {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::EAGAIN) {
+                    break;
+                }
+                log::warn!("[wl] selection read error: {e}");
+                done = true;
+                break;
+            }
+        }
+        if done {
+            if !read.buf.is_empty() {
+                let text = String::from_utf8_lossy(&read.buf).into_owned();
+                if !text.is_empty() {
+                    log::info!("[wl] selection read {} bytes", text.len());
+                    self.shared.lock().unwrap().selection_text = Some(text);
+                }
+            }
+        } else if Instant::now() > read.deadline {
+            log::warn!("[wl] selection read timed out (source never wrote)");
+        } else {
+            self.selection_read = Some(read);
+        }
+    }
+
+    /// Offer the host clipboard text to Chrome as the selection:
+    /// data_offer + offer(mime) + selection, per the wl_data_device
+    /// protocol (the selection event carries the wl_data_offer, not
+    /// the source). Runs when the host text changed and Chrome has
+    /// a data device; a no-op otherwise.
+    ///
+    /// The current selection source (usually Chrome's own copy) is
+    /// cancelled first: without `cancelled`, Chrome still believes
+    /// it owns the clipboard and pastes its internal text instead
+    /// of the offered one.
+    fn maybe_offer_host_clipboard(&mut self) {
+        let Some(text) = self.host_clipboard.clone() else { return };
+        if self.host_offered.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        let Some(cid) = self.toplevel_client.clone() else { return };
+        let Some(device) = self.data_devices.get(&cid).cloned() else { return };
+        // get_client takes any object id owned by the client (here
+        // the data device); there is no ClientId -> Client lookup.
+        let Ok(client) = self.dh.get_client(device.id()) else { return };
+        let Ok(offer) =
+            client.create_resource::<WlDataOffer, (), CompositorState>(&self.dh, 3, ())
+        else {
+            return;
+        };
+        self.cancel_selection_source();
+        device.data_offer(&offer);
+        for mime in Self::CLIPBOARD_MIMES {
+            offer.offer(mime.to_string());
+        }
+        device.selection(Some(&offer));
+        log::info!(
+            "[wl] offered host clipboard ({} chars) to Chrome",
+            text.chars().count()
+        );
+        self.offers.insert(offer.id(), offer);
+        self.host_offered = Some(text);
+    }
+
+    /// Cancel the current selection source (it lost the selection)
+    /// and drop any pending read of it.
+    fn cancel_selection_source(&mut self) {
+        if let Some(old) = self.selection_source.take() {
+            if let Some(s) = self.data_sources.get(&old) {
+                s.resource.cancelled();
+            }
+        }
+        self.selection_read = None;
+    }
+
+    /// Forget a wl_data_source (destroyed by Chrome). If it owned
+    /// the selection, the selection is gone too.
+    fn remove_data_source(&mut self, id: &ObjectId) {
+        self.data_sources.remove(id);
+        if self.selection_source.as_ref() == Some(id) {
+            self.selection_source = None;
+            self.selection_read = None;
+        }
+    }
+
+    /// Send text-input enter to the toplevel client's text inputs
+    /// that have not entered yet (Chrome needs enter before it
+    /// enables the text input for a focused field).
+    fn text_input_enter(&mut self) {
+        let Some(surf) = self.toplevel_surface.clone() else { return };
+        let Some(cid) = self.toplevel_client.clone() else { return };
+        // Collect first: sending enter needs &mut self (serials).
+        let mut targets: Vec<ZwpTextInputV3> = Vec::new();
+        for e in self.text_inputs.values_mut() {
+            if e.client == cid && !e.entered {
+                e.entered = true;
+                targets.push(e.resource.clone());
+            }
+        }
+        for ti in targets {
+            ti.enter(&surf);
+            let serial = self.next_serial();
+            ti.done(serial);
+        }
+    }
+
+    /// Send leave to all entered text inputs (keyboard focus left).
+    /// `surf` is the surface focus left (the leave event carries
+    /// it).
+    fn text_input_leave(&mut self, surf: &WlSurface) {
+        for e in self.text_inputs.values_mut() {
+            if e.entered {
+                e.resource.leave(surf);
+                e.entered = false;
+            }
+        }
+        self.shared.lock().unwrap().text_input_active = false;
+    }
+
+    /// Apply `f` to the enabled text input of the toplevel client
+    /// (if any), then send done so Chrome applies the change.
+    fn send_text_input(&mut self, f: impl Fn(&ZwpTextInputV3)) {
+        let Some(cid) = self.toplevel_client.clone() else { return };
+        let mut target: Option<ZwpTextInputV3> = None;
+        for e in self.text_inputs.values() {
+            if e.client == cid && e.enabled {
+                target = Some(e.resource.clone());
+                break;
+            }
+        }
+        let Some(ti) = target else {
+            log::debug!("[wl] IME event with no enabled text input");
+            return;
+        };
+        f(&ti);
+        let serial = self.next_serial();
+        ti.done(serial);
+    }
+}
+
 // ---- globals ----
 
 impl GlobalDispatch<WlCompositor, ()> for CompositorState {
@@ -876,6 +1327,32 @@ impl GlobalDispatch<WlDataDeviceManager, ()> for CompositorState {
         _handle: &DisplayHandle,
         _client: &Client,
         resource: New<WlDataDeviceManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, CompositorState>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl GlobalDispatch<WpCursorShapeManagerV1, ()> for CompositorState {
+    fn bind(
+        _state: &mut CompositorState,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<WpCursorShapeManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, CompositorState>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl GlobalDispatch<ZwpTextInputManagerV3, ()> for CompositorState {
+    fn bind(
+        _state: &mut CompositorState,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwpTextInputManagerV3>,
         _global_data: &(),
         data_init: &mut DataInit<'_, CompositorState>,
     ) {
@@ -1125,14 +1602,38 @@ impl Dispatch<WlSeat, ()> for CompositorState {
 
 impl Dispatch<WlPointer, ()> for CompositorState {
     fn request(
-        _state: &mut CompositorState,
+        state: &mut CompositorState,
         _client: &Client,
         _resource: &WlPointer,
-        _request: wl_pointer::Request,
+        request: wl_pointer::Request,
         _data: &(),
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, CompositorState>,
     ) {
+        // Chrome uses wl_pointer.set_cursor only for cursors the
+        // cursor-shape protocol cannot express (custom bitmaps),
+        // and for hiding the cursor (NULL surface). The bitmap
+        // itself cannot be shown on the host window (egui only
+        // sets named icons), so a bitmap cursor leaves the host
+        // icon unchanged; a NULL surface resets it to the default
+        // instead of hiding the host cursor (hiding would strand
+        // the user with no visible pointer over the tile).
+        if let wl_pointer::Request::SetCursor { serial, surface, hotspot_x, hotspot_y } =
+            request
+        {
+            match surface {
+                Some(s) => {
+                    log::info!(
+                        "[wl] set_cursor surface={:?} hotspot=({hotspot_x},{hotspot_y}) serial={serial}",
+                        s.id()
+                    );
+                }
+                None => {
+                    log::info!("[wl] set_cursor NULL serial={serial}");
+                    state.shared.lock().unwrap().cursor_shape = eframe::egui::CursorIcon::Default;
+                }
+            }
+        }
     }
 
     fn destroyed(
@@ -1246,8 +1747,8 @@ impl Dispatch<WlSubsurface, ()> for CompositorState {
 
 impl Dispatch<WlDataDeviceManager, ()> for CompositorState {
     fn request(
-        _state: &mut CompositorState,
-        _client: &Client,
+        state: &mut CompositorState,
+        client: &Client,
         _resource: &WlDataDeviceManager,
         request: wl_data_device_manager::Request,
         _data: &(),
@@ -1256,10 +1757,17 @@ impl Dispatch<WlDataDeviceManager, ()> for CompositorState {
     ) {
         match request {
             wl_data_device_manager::Request::CreateDataSource { id } => {
-                data_init.init(id, ());
+                let src = data_init.init(id, ());
+                log::debug!("[wl] create_data_source client={:?}", client.id());
+                state.data_sources.insert(
+                    src.id(),
+                    DataSourceState { resource: src, mime_types: Vec::new() },
+                );
             }
             wl_data_device_manager::Request::GetDataDevice { id, .. } => {
-                data_init.init(id, ());
+                let dev = data_init.init(id, ());
+                log::debug!("[wl] get_data_device client={:?}", client.id());
+                state.data_devices.insert(client.id(), dev);
             }
             _ => {}
         }
@@ -1268,27 +1776,288 @@ impl Dispatch<WlDataDeviceManager, ()> for CompositorState {
 
 impl Dispatch<WlDataSource, ()> for CompositorState {
     fn request(
-        _state: &mut CompositorState,
+        state: &mut CompositorState,
         _client: &Client,
-        _resource: &WlDataSource,
-        _request: wl_data_source::Request,
+        resource: &WlDataSource,
+        request: wl_data_source::Request,
         _data: &(),
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, CompositorState>,
     ) {
+        match request {
+            wl_data_source::Request::Offer { mime_type } => {
+                if let Some(s) = state.data_sources.get_mut(&resource.id()) {
+                    if !s.mime_types.contains(&mime_type) {
+                        s.mime_types.push(mime_type);
+                    }
+                }
+            }
+            wl_data_source::Request::Destroy => {
+                state.remove_data_source(&resource.id());
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut CompositorState,
+        _client: ClientId,
+        resource: &WlDataSource,
+        _data: &(),
+    ) {
+        state.remove_data_source(&resource.id());
     }
 }
 
 impl Dispatch<WlDataDevice, ()> for CompositorState {
     fn request(
-        _state: &mut CompositorState,
+        state: &mut CompositorState,
         _client: &Client,
         _resource: &WlDataDevice,
-        _request: wl_data_device::Request,
+        request: wl_data_device::Request,
         _data: &(),
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, CompositorState>,
     ) {
+        match request {
+            // Drag-and-drop is out of scope: StartDrag is ignored.
+            wl_data_device::Request::SetSelection { source, serial } => {
+                log::info!("[wl] set_selection source={source:?} serial={serial}");
+                state.cancel_selection_source();
+                if let Some(src) = source {
+                    let id = src.id();
+                    state.selection_source = Some(id.clone());
+                    state.start_selection_read(&id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut CompositorState,
+        client: ClientId,
+        _resource: &WlDataDevice,
+        _data: &(),
+    ) {
+        state.data_devices.remove(&client);
+    }
+}
+
+impl Dispatch<WlDataOffer, ()> for CompositorState {
+    fn request(
+        state: &mut CompositorState,
+        _client: &Client,
+        resource: &WlDataOffer,
+        request: wl_data_offer::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, CompositorState>,
+    ) {
+        match request {
+            // Chrome pasting host clipboard text: write it into the
+            // fd Chrome gave us. All offered mimes are plain text,
+            // so the mime does not change the bytes. The fd is
+            // closed when it drops at the end of this arm.
+            wl_data_offer::Request::Receive { mime_type, fd } => {
+                use std::os::unix::io::AsRawFd;
+                let text = state.host_clipboard.clone().unwrap_or_default();
+                let bytes = text.as_bytes();
+                let mut off = 0usize;
+                while off < bytes.len() {
+                    let n = unsafe {
+                        libc::write(
+                            fd.as_raw_fd(),
+                            bytes[off..].as_ptr() as *const libc::c_void,
+                            bytes.len() - off,
+                        )
+                    };
+                    if n <= 0 {
+                        break;
+                    }
+                    off += n as usize;
+                }
+                log::info!("[wl] data_offer receive mime={mime_type} wrote {off} bytes");
+            }
+            wl_data_offer::Request::Destroy => {
+                state.offers.remove(&resource.id());
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut CompositorState,
+        _client: ClientId,
+        resource: &WlDataOffer,
+        _data: &(),
+    ) {
+        state.offers.remove(&resource.id());
+    }
+}
+
+// ---- dispatch: cursor-shape-v1 ----
+
+impl Dispatch<WpCursorShapeManagerV1, ()> for CompositorState {
+    fn request(
+        state: &mut CompositorState,
+        client: &Client,
+        _resource: &WpCursorShapeManagerV1,
+        request: wp_cursor_shape_manager_v1::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, CompositorState>,
+    ) {
+        match request {
+            wp_cursor_shape_manager_v1::Request::GetPointer { cursor_shape_device, .. } => {
+                let dev = data_init.init(cursor_shape_device, ());
+                state.cursor_devices.insert(client.id(), dev);
+            }
+            // No tablet support: a tablet-tool device is still
+            // created so the client does not get a protocol error,
+            // but its SetShape is ignored (there is no tablet
+            // pointer to show it on).
+            wp_cursor_shape_manager_v1::Request::GetTabletToolV2 { cursor_shape_device, .. } => {
+                let dev = data_init.init(cursor_shape_device, ());
+                let _ = dev;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WpCursorShapeDeviceV1, ()> for CompositorState {
+    fn request(
+        state: &mut CompositorState,
+        _client: &Client,
+        _resource: &WpCursorShapeDeviceV1,
+        request: wp_cursor_shape_device_v1::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, CompositorState>,
+    ) {
+        match request {
+            wp_cursor_shape_device_v1::Request::SetShape { serial, shape } => {
+                let icon = cursor_icon_for_shape(shape);
+                log::info!("[wl] cursor shape {shape:?} -> {icon:?} (serial {serial})");
+                state.shared.lock().unwrap().cursor_shape = icon;
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut CompositorState,
+        client: ClientId,
+        _resource: &WpCursorShapeDeviceV1,
+        _data: &(),
+    ) {
+        state.cursor_devices.remove(&client);
+    }
+}
+
+// ---- dispatch: text-input-v3 ----
+
+impl Dispatch<ZwpTextInputManagerV3, ()> for CompositorState {
+    fn request(
+        state: &mut CompositorState,
+        client: &Client,
+        _resource: &ZwpTextInputManagerV3,
+        request: zwp_text_input_manager_v3::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, CompositorState>,
+    ) {
+        match request {
+            zwp_text_input_manager_v3::Request::GetTextInput { id, .. } => {
+                let ti = data_init.init(id, ());
+                log::debug!("[wl] get_text_input client={:?}", client.id());
+                state.text_inputs.insert(
+                    ti.id(),
+                    TextInputEntry {
+                        resource: ti,
+                        client: client.id(),
+                        enabled: false,
+                        entered: false,
+                        password: false,
+                        rect: (0, 0, 0, 0),
+                        surrounding: String::new(),
+                        cursor: 0,
+                        anchor: 0,
+                    },
+                );
+                state.text_input_enter();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, ()> for CompositorState {
+    fn request(
+        state: &mut CompositorState,
+        _client: &Client,
+        resource: &ZwpTextInputV3,
+        request: zwp_text_input_v3::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, CompositorState>,
+    ) {
+        match request {
+            zwp_text_input_v3::Request::Enable => {
+                if let Some(e) = state.text_inputs.get_mut(&resource.id()) {
+                    e.enabled = true;
+                }
+                state.shared.lock().unwrap().text_input_active = true;
+                log::info!("[wl] text-input enable");
+            }
+            zwp_text_input_v3::Request::Disable => {
+                if let Some(e) = state.text_inputs.get_mut(&resource.id()) {
+                    e.enabled = false;
+                }
+                state.shared.lock().unwrap().text_input_active = false;
+                log::info!("[wl] text-input disable");
+            }
+            zwp_text_input_v3::Request::SetSurroundingText { text, cursor, anchor } => {
+                if let Some(e) = state.text_inputs.get_mut(&resource.id()) {
+                    e.surrounding = text.chars().take(1024).collect();
+                    e.cursor = cursor;
+                    e.anchor = anchor;
+                }
+                state.shared.lock().unwrap().text_input_surrounding =
+                    text.chars().take(256).collect();
+            }
+            zwp_text_input_v3::Request::SetContentType { hint: _, purpose } => {
+                let password =
+                    matches!(purpose, WEnum::Value(zwp_text_input_v3::ContentPurpose::Password));
+                if let Some(e) = state.text_inputs.get_mut(&resource.id()) {
+                    e.password = password;
+                }
+                state.shared.lock().unwrap().text_input_password = password;
+            }
+            zwp_text_input_v3::Request::SetCursorRectangle { x, y, width, height } => {
+                if let Some(e) = state.text_inputs.get_mut(&resource.id()) {
+                    e.rect = (x, y, width, height);
+                }
+                state.shared.lock().unwrap().text_input_rect = (x, y, width, height);
+                log::info!("[wl] text-input cursor rect {x},{y} {width}x{height}");
+            }
+            zwp_text_input_v3::Request::SetTextChangeCause { .. } => {}
+            zwp_text_input_v3::Request::Commit => {}
+            zwp_text_input_v3::Request::Destroy => {
+                state.text_inputs.remove(&resource.id());
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut CompositorState,
+        _client: ClientId,
+        resource: &ZwpTextInputV3,
+        _data: &(),
+    ) {
+        state.text_inputs.remove(&resource.id());
     }
 }
 
@@ -1465,6 +2234,7 @@ impl CompositorState {
         let serial = self.next_serial();
         kb.enter(serial, &surf, vec![]);
         self.keyboard_focused = true;
+        self.text_input_enter();
     }
 
     fn apply_input(&mut self, ev: InputEvent) {
@@ -1557,6 +2327,9 @@ impl CompositorState {
                     }
                     self.pointer_inside = false;
                     self.keyboard_focused = false;
+                    if let Some(surf) = self.toplevel_surface.clone() {
+                        self.text_input_leave(&surf);
+                    }
                 }
             }
             InputEvent::Key { keycode, pressed } => {
@@ -1574,6 +2347,44 @@ impl CompositorState {
                         wl_keyboard::KeyState::Released
                     },
                 );
+            }
+            InputEvent::HostClipboard(text) => {
+                log::info!("[wl] host clipboard {} chars", text.chars().count());
+                self.host_clipboard = Some(text);
+                self.maybe_offer_host_clipboard();
+            }
+            InputEvent::ImePreedit { text, cursor_begin, cursor_end } => {
+                log::debug!(
+                    "[wl] IME preedit {text:?} cursor=({cursor_begin},{cursor_end})"
+                );
+                self.send_text_input(|ti| {
+                    ti.preedit_string(Some(text.clone()), cursor_begin, cursor_end);
+                });
+            }
+            InputEvent::ImeCommit(text) => {
+                log::info!("[wl] IME commit {text:?}");
+                self.send_text_input(|ti| {
+                    ti.commit_string(Some(text.clone()));
+                });
+            }
+            InputEvent::ImeDeleteSurrounding { before_chars, after_chars } => {
+                // delete_surrounding_text counts bytes; egui counts
+                // chars. Convert with the surrounding text Chrome
+                // last reported (best effort when it is missing).
+                let (surrounding, cursor) = self
+                    .text_inputs
+                    .values()
+                    .find(|e| e.enabled)
+                    .map(|e| (e.surrounding.clone(), e.cursor))
+                    .unwrap_or_default();
+                let before = surrounding_bytes(&surrounding, cursor, before_chars, true);
+                let after = surrounding_bytes(&surrounding, cursor, after_chars, false);
+                log::debug!(
+                    "[wl] IME delete surrounding before={before_chars} ({before}B) after={after_chars} ({after}B)"
+                );
+                self.send_text_input(|ti| {
+                    ti.delete_surrounding_text(before, after);
+                });
             }
         }
     }
@@ -2362,6 +3173,270 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
     #[ignore]
     async fn probe_back_forward() {
         probe_back_forward_run().await;
+    }
+
+    /// Input probe: cursor shape, clipboard copy/paste, and
+    /// text-input-v3 (IME) against a real Chrome, on the local
+    /// input fields in tests/input_probe.html (no live site).
+    /// Run:
+    ///   cargo test --release --features wayland probe_input_clipboard_ime -- \
+    ///     --ignored --nocapture --test-threads=1
+    async fn probe_input_run() {
+        let server = EmbeddedServer::start().expect("start embedded server");
+        server.set_size(1280, 720);
+        let dir = std::env::temp_dir()
+            .join(format!("tvjp-wl-probe-input-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("probe dir");
+        let page = dir.join("input_probe.html");
+        std::fs::write(&page, include_str!("../tests/input_probe.html"))
+            .expect("write probe page");
+        let url = format!("file://{}", page.display());
+
+        let chromedriver = crate::chrome::chromedriver_binary()
+            .expect("chromedriver not found");
+        let chrome_bin =
+            crate::chrome::chrome_binary().expect("chrome not found");
+        let port = probe_free_port();
+        let cd_log = dir.join("chromedriver.log");
+        let cd_err = std::fs::File::create(&cd_log).expect("cd log");
+        let mut child = std::process::Command::new(&chromedriver)
+            .arg(format!("--port={port}"))
+            .env("WAYLAND_DISPLAY", server.socket_name())
+            .env("XDG_RUNTIME_DIR", EmbeddedServer::runtime_dir())
+            .env("WAYLAND_DEBUG", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(cd_err))
+            .spawn()
+            .expect("spawn chromedriver");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+                break;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("chromedriver did not listen in 15 s");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let profile = dir.join("profile");
+        let mut caps = thirtyfour::DesiredCapabilities::chrome();
+        {
+            use thirtyfour::common::capabilities::chromium::ChromiumLikeCapabilities;
+            caps.set_binary(&chrome_bin).expect("set_binary");
+            caps.add_arg(&format!("--user-data-dir={}", profile.display()))
+                .expect("arg");
+            caps.add_arg(&format!("--app={url}")).expect("arg");
+            caps.add_arg("--ozone-platform=wayland").expect("arg");
+            caps.add_arg("--window-size=1280,720").expect("arg");
+            caps.add_arg("--no-first-run").expect("arg");
+            caps.add_arg("--password-store=basic").expect("arg");
+            caps.add_arg("--disable-blink-features=AutomationControlled")
+                .expect("arg");
+            caps.add_exclude_switch("enable-automation").expect("arg");
+        }
+        let driver = tokio::time::timeout(
+            Duration::from_secs(60),
+            thirtyfour::WebDriver::new(
+                &format!("http://127.0.0.1:{port}"),
+                caps,
+            ),
+        )
+        .await
+        .expect("webdriver new timeout")
+        .expect("webdriver new failed");
+        let mut failures: Vec<String> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !server.toplevel_mapped() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        eprintln!("PROBE [input] toplevel_mapped={}", server.toplevel_mapped());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        // (a) cursor shape: hover the text input -> Text (I-beam),
+        // the link -> PointingHand, plain page -> Default. Poll:
+        // Chrome sends SetShape on pointer motion, asynchronously.
+        async fn poll_shape(
+            server: &EmbeddedServer,
+            want: eframe::egui::CursorIcon,
+            secs: u64,
+        ) -> eframe::egui::CursorIcon {
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            loop {
+                let got = server.cursor_shape();
+                if got == want || Instant::now() > deadline {
+                    return got;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        server.pointer_motion(150.0, 215.0);
+        let got = poll_shape(&server, eframe::egui::CursorIcon::Text, 5).await;
+        eprintln!("PROBE [input] cursor over text input: {got:?} (want Text)");
+        if got != eframe::egui::CursorIcon::Text {
+            failures.push(format!("cursor over input is {got:?}, want Text"));
+        }
+        server.pointer_motion(150.0, 510.0);
+        let got = poll_shape(&server, eframe::egui::CursorIcon::PointingHand, 5).await;
+        eprintln!("PROBE [input] cursor over link: {got:?} (want PointingHand)");
+        if got != eframe::egui::CursorIcon::PointingHand {
+            failures.push(format!("cursor over link is {got:?}, want PointingHand"));
+        }
+        server.pointer_motion(700.0, 100.0);
+        let got = poll_shape(&server, eframe::egui::CursorIcon::Default, 5).await;
+        eprintln!("PROBE [input] cursor over plain page: {got:?} (want Default)");
+        if got != eframe::egui::CursorIcon::Default {
+            failures.push(format!("cursor over plain page is {got:?}, want Default"));
+        }
+
+        // (b) clipboard: type into the input, select all, Ctrl+C,
+        // then read the selection back from the server (this is
+        // what the GUI puts on the host clipboard).
+        probe_click(&server, 150.0, 215.0).await;
+        for code in [35u32, 18, 38, 38, 24] {
+            // h e l l o
+            probe_key(&server, code).await;
+        }
+        let val = probe_eval(&driver, "return document.getElementById('t').value;").await;
+        eprintln!("PROBE [input] typed value={val} (want \"hello\")");
+        if val.as_str() != Some("hello") {
+            failures.push(format!("typed {val:?}, want \"hello\""));
+        }
+        server.set_modifiers(4);
+        probe_key(&server, 30).await; // Ctrl+A
+        server.set_modifiers(0);
+        server.set_modifiers(4);
+        probe_key(&server, 46).await; // Ctrl+C
+        server.set_modifiers(0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut sel: Option<String> = None;
+        while Instant::now() < deadline {
+            if let Some(t) = server.selection_text() {
+                sel = Some(t);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        eprintln!("PROBE [input] selection after Ctrl+C: {sel:?} (want \"hello\")");
+        if sel.as_deref() != Some("hello") {
+            failures.push(format!("selection is {sel:?}, want \"hello\""));
+        }
+        // Paste: clear the field, offer host text, Ctrl+V.
+        // (The offer cancels Chrome's own "hello" selection first:
+        // without the cancel Chrome pastes its internal text.)
+        probe_eval(&driver, "document.getElementById('t').value=''; return true;").await;
+        let cleared = probe_eval(&driver, "return document.getElementById('t').value;").await;
+        eprintln!("PROBE [input] value after JS clear: {cleared:?} (want \"\")");
+        if cleared.as_str() != Some("") {
+            failures.push(format!("JS clear left {cleared:?}"));
+        }
+        server.set_host_clipboard("pasted-123".to_string());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        server.set_modifiers(4);
+        probe_key(&server, 47).await; // Ctrl+V
+        server.set_modifiers(0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut val2 = String::new();
+        let mut last_seen = String::new();
+        while Instant::now() < deadline {
+            let v = probe_eval(&driver, "return document.getElementById('t').value;").await;
+            last_seen = v.as_str().unwrap_or("").to_string();
+            if last_seen == "pasted-123" {
+                val2 = last_seen.clone();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        eprintln!("PROBE [input] value after paste: {last_seen:?} (want \"pasted-123\")");
+        if val2 != "pasted-123" {
+            failures.push(format!("paste gave {last_seen:?}, want \"pasted-123\""));
+        }
+
+        // (c) text-input-v3: the focused field must enable Chrome's
+        // text input; a host IME commit must land in the field.
+        // (Preedit changes no value; it must not break the field.)
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut active = false;
+        while Instant::now() < deadline {
+            if server.text_input_state().0 {
+                active = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        eprintln!("PROBE [input] text_input_active={active}");
+        if !active {
+            failures.push("text input never enabled after focusing the field".to_string());
+        }
+        let (active_now, rect, password) = server.text_input_state();
+        eprintln!(
+            "PROBE [input] text_input state active={active_now} rect={rect:?} password={password}"
+        );
+        server.ime_preedit("か".to_string(), 0, 3);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let val3 = probe_eval(&driver, "return document.getElementById('t').value;").await;
+        // Chrome's input.value reflects the in-progress composition,
+        // so the preedit text shows up appended to the value.
+        eprintln!("PROBE [input] value after preedit: {val3:?} (want \"pasted-123か\")");
+        if val3.as_str() != Some("pasted-123か") {
+            failures.push(format!("preedit gave {val3:?}, want \"pasted-123か\""));
+        }
+        server.ime_commit("あ".to_string());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut val4 = String::new();
+        let mut last_seen4 = String::new();
+        while Instant::now() < deadline {
+            let v = probe_eval(&driver, "return document.getElementById('t').value;").await;
+            last_seen4 = v.as_str().unwrap_or("").to_string();
+            if last_seen4 == "pasted-123あ" {
+                val4 = last_seen4.clone();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        eprintln!("PROBE [input] value after IME commit: {last_seen4:?} (want \"pasted-123あ\")");
+        if val4 != "pasted-123あ" {
+            failures.push(format!("IME commit gave {last_seen4:?}, want \"pasted-123あ\""));
+        }
+
+        let _ = driver.quit().await;
+        let _ = child.kill();
+        let _ = child.wait();
+        // Which protocols did Chrome actually use? (WAYLAND_DEBUG=1)
+        if let Ok(log) = std::fs::read_to_string(&cd_log) {
+            let count = |pat: &str| log.matches(pat).count();
+            eprintln!(
+                "PROBE [input] cdlog lines={} wp_cursor_shape_manager_v1={} set_shape={} set_cursor={} zwp_text_input_manager_v3={} text_input_enable={} wl_data_device_manager={} set_selection={} data_offer={}",
+                log.lines().count(),
+                count("wp_cursor_shape_manager_v1"),
+                count("set_shape"),
+                count("wl_pointer.set_cursor"),
+                count("zwp_text_input_manager_v3"),
+                count("zwp_text_input_v3.enable"),
+                count("wl_data_device_manager"),
+                count("set_selection"),
+                count("wl_data_device.data_offer"),
+            );
+            for line in log.lines().filter(|l| {
+                l.contains("cursor_shape") || l.contains("text_input") || l.contains("data_device")
+            }).take(10) {
+                eprintln!("PROBE [input] cdlog: {line}");
+            }
+        }
+        if failures.is_empty() {
+            let _ = std::fs::remove_dir_all(&dir);
+        } else {
+            eprintln!("PROBE [input] temp dir kept: {}", dir.display());
+        }
+        assert!(failures.is_empty(), "probe failures: {failures:?}");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn probe_input_clipboard_ime() {
+        probe_input_run().await;
     }
 
     /// What keymap does the server actually send, and what keysym

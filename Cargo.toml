@@ -72,7 +72,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 zbus = { version = "5", features = ["tokio"] }
 # Embedded Wayland server (feature `wayland` only).
 wayland-server = { version = "0.31", optional = true }
-wayland-protocols = { version = "0.32", features = ["server"], optional = true }
+# staging: wp_cursor_shape_manager_v1 (cursor-shape-v1); unstable:
+# zwp_text_input_manager_v3 (text-input-v3). Both are server-side
+# only here (see src/wayland_embed.rs).
+wayland-protocols = { version = "0.32", features = ["server", "staging", "unstable"], optional = true }
 # XKB keymap for the embedded server's wl_keyboard (libxkbcommon).
 xkbcommon = { version = "0.9", optional = true }
 
