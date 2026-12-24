@@ -453,14 +453,55 @@ Rチャンネル TV の注意: `div.chakra-skeleton > img` の alt 属性は
 次の音声チャンクから反映される。選択は `channels.toml` の `audio_mode`
 ("stereo" 既定 / "main" / "sub") に保存され、次回起動時にも使われる。
 
+## 音量
+
+画面下部のステータスバー (`Panel::bottom("status")`) に音量調節がある:
+スライダー 0–100% と「ミュート」トグルで、再生中のソースの音量を変える。
+設定は `channels.toml` の `volume` (0.0–1.0、既定 1.0) / `muted` (既定
+false) に保存され (`Config::save_volume`、行単位の書換え、正規表現なし)、
+次回起動時に復元される。書き戻しはドラッグ終了時とミュート切替時に行う
+(ドラッグ中の毎ティックでは書かない)。
+
+実装方式はプレイヤー側の音量で、PipeWire のアプリ別音量 (wpctl / pw-cli)
+は不採用。理由:
+
+- ワンセグの音は tvjp 自身の cpal 出力 (`src/audio.rs`) なので、コールバック
+  内でサンプルにゲインを掛けるのが最も直接で確実。PipeWire の sink-input
+  の ID 照合も、スライダーの毎ティックでの wpctl 起動も要らない。
+  `AudioOutput` が `VolumeGain` (共有の AtomicU32/AtomicBool) を持ち、
+  コールバックは呼び出しごとに1回だけゲインを読む (ミュート時は 0.0)。
+- Web の音はページのメイン `<video>` の `volume` / `muted` で、FFI の
+  `tvjp_play_volume` / `tvjp_play_mute` と同じ手口 (選択規則も同じ:
+  100x100px 超で最大の video)。`ChromeBackend::set_video_volume` (同期)
+  と `set_video_volume_async` (GUI 用: ブロッキング eval を別スレッドで
+  行い、結果をチャンネルで返す) を `src/chrome.rs` に追加した。GUI は
+  チャンネル開始時とスライダー/ミュート変更時に dirty フラグを立て、
+  `poll_web_volume` が 1 秒間隔・最大 20 回まで再試行する。返された video
+  状態が要求と一致したら dirty を消す。再試行が必要な理由は2つ: ページに
+  まだ video が無いことがあることと、プレイヤー駆動が `play()` 解決の
+  約 500ms 後に一度 unmute するため、早すぎるミュート適用は打ち消される
+  こと。プレイヤーが自分の音量を再適用し続ける場合は 20 回で諦めて
+  ステータス行に「音量の反映に失敗しました」と出す。
+- PipeWire 側は Chrome の sink-input を名前で照合するのが壊れやすく、
+  wpctl が無い環境ではフォールバックも要るため、堅い方として選ばなかった。
+  この方式では `wpctl get-volume` の sink 音量は変わらないのが期待結果
+  (変わるのは video 要素の音量と cpal のゲイン)。確認は video.volume の
+  読戻しとゲインの単体テスト、PipeWire モニタ録音の RMS 比較で行う。
+- CEF / Servo バックエンドには音量の経路が無い (CEF は既定ビルドでは
+  コンパイルされず、Servo は別ウィンドウで IPC が無い) ため、その
+  チャンネルでは値は保存されるだけで反映されない。
+- デバッグ状態ファイル (`TVJP_DEBUG_STATE`) に `volume` / `muted` を
+  追加した (スクリーンショットなしでスライダーの反映を確認できる)。
+
 ## Webチャンネル (インターネットTV・ライブ配信)
 
 画面上部の「Web:」行から選ぶ。すべての Web チャンネルは実 Google Chrome
 (selenium-chrome バックエンド) で開く。Chrome は別ウィンドウだが、
 `--app` モードで装飾を消し、親ウィンドウの移動・リサイズに合わせて
 タイル領域にぴったり重ねるので、見た目上はタイルに埋め込まれている
-ように見える (詳細は下記)。操作 (再生・音量・ログイン) は Chrome の
-ウィンドウで行い、映像と音声は Chrome のウィンドウから出る。
+ように見える (詳細は下記)。操作 (再生・ログイン) は Chrome の
+ウィンドウで行い、映像と音声は Chrome のウィンドウから出る。音量は
+画面下部のステータスバーでも変えられる (「音量」を参照)。
 CEF (Chromium) のオフスクリーン描画をタイル内に表示するバックエンドと
 Servo バックエンドは、コードは残してあるが既定のビルドではコンパイル
 されない (Cargo の `cef` / `servo` feature で opt-in。
@@ -1051,18 +1092,20 @@ DRM やコーデックの問題を解決するものではなく、モバイル�
 - `player/` (tv-player 0.1.0、cdylib `libtvjp_oneseg.so`) — FFmpeg (ffmpeg-next) で TS を分離・復号。映像 H.264 → RGB24、音声 AAC → f32 ステレオ 48kHz。arib クレートで SDT からサービス名を取得し、TS バイトを tee して arib パーサにも流す。C ABI (`tv_player_start` / `tv_player_stop` / `tv_player_stats` / `tv_save_png`、ABI バージョン 1) でメインバイナリとやり取りする。
 - `src/player_lib.rs` — `libloading` (dlopen) で `libtvjp_oneseg.so` を読み込む。読み込みに失敗した場合はワンセグを無効化し、その旨を表示する。
 - `src/player.rs` — 再生の型 (`StreamInfo` / `VideoFrame` / `AudioChunk` / `PlayerEvent` / `VideoScheduler`) と、`.so` への薄いラッパー (`Player`)。FFmpeg を直接リンクしない。
-- `src/app.rs` — eframe UI: チャンネル一覧、映像、番組情報、ロック状態、再生/停止、音声モード、Web チャンネル。
+- `src/app.rs` — eframe UI: チャンネル一覧、映像、番組情報、ロック状態、再生/停止、音声モード、音量 (ステータスバーのスライダー + ミュート)、Web チャンネル。
 - `src/web.rs` — CEF (Chromium Embedded Framework) の Web ブラウザ。
   オフスクリーン描画で BGRA フレームを受け取り、音声は PCM で cpal へ。
   入力転送 (マウス/キーボード)、Widevine CDM の読み込み、サイトごとの
   User-Agent 偽装 (リクエスト単位のヘッダ上書き) もここで行う。
 - `src/chrome.rs` — 実 Google Chrome (Selenium/chromedriver) の
   バックエンド。chromedriver を子プロセスで起動し、thirtyfour クレートで
-  駆動する。専用スレッドが tokio ランタイムと WebDriver セッションを持ち、
+  駆動する。メイン `<video>` の音量/ミュート (`set_video_volume` /
+  `set_video_volume_async`) もここにある。専用スレッドが tokio ランタイムと WebDriver セッションを持ち、
   GUI とは mpsc チャンネルでやり取りする (ナビゲーションは非同期、JS
   実行は応答付き)。全 Web チャンネル用。
 - `src/audio.rs` — cpal 音声出力 (失敗時は映像のみで続行)。音声モード
-  (主音声/副音声/ステレオ) のチャンネル振り分けもここで行う。
+  (主音声/副音声/ステレオ) のチャンネル振り分けと、音量ゲイン
+  (`VolumeGain`、cpal コールバック内でサンプルに掛ける) もここで行う。
 - `scripts/rx1seg_live.py` — 旧ライブ用フローグラフ (Python)。現在は既定の
   受信経路としては使われず、リポジトリに残してあるだけ。現行の受信は
   `rx1seg` (gr-isdbt-jp) による。
