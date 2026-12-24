@@ -936,12 +936,40 @@ pub(crate) const CARET_RECT_JS: &str = r#"return (() => {
       return {x: x, y: y, w: 2, h: lh};
     };
     const measure = (el) => measureUpTo(el, el.selectionStart);
-    const st = window.__tvjpIme = {composing: false, startRect: null, preeditText: '', measure: measure, measureUpTo: measureUpTo};
+    const st = window.__tvjpIme = {composing: false, startRect: null, preeditText: '', log: [], measure: measure, measureUpTo: measureUpTo};
+    // Event log for the real-desktop diagnosis: entries carry
+    // kinds, lengths and positions only, never the typed text.
+    // They are drained by every CARET_RECT_JS evaluation and
+    // handed to the Rust side, which writes them to the IME log
+    // file. Ring buffer, capped so a long session cannot grow it
+    // without bound.
+    const logEv = (kind, dataLen) => {
+      const a = document.activeElement;
+      st.log.push([
+        Math.round(performance.now()),
+        kind,
+        dataLen,
+        a && typeof a.value === 'string' ? a.value.length : -1,
+        a && typeof a.selectionStart === 'number' ? a.selectionStart : -1,
+        a && typeof a.selectionEnd === 'number' ? a.selectionEnd : -1,
+      ]);
+      if (st.log.length > 100) st.log.splice(0, st.log.length - 100);
+    };
     document.addEventListener('compositionstart', (e) => {
       st.composing = true;
-      st.preeditText = '';
-      const m = measure(e.target);
+      // The start event may already carry preedit text: then the
+      // caret can already sit at the preedit's end, so derive the
+      // start by subtracting the preedit length instead of
+      // trusting the caret position. (Chrome's start event
+      // usually carries no data; the empty-data path below is the
+      // common one, verified in the probe.)
+      const d = e.data || '';
+      st.preeditText = d;
+      const m = (d && e.target && typeof e.target.selectionStart === 'number')
+        ? measureUpTo(e.target, e.target.selectionStart - d.length)
+        : measure(e.target);
       st.startRect = m ? {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight} : null;
+      logEv('start', d.length);
     }, true);
     document.addEventListener('compositionupdate', (e) => {
       // Remember the current preedit text: the conversion range
@@ -952,32 +980,60 @@ pub(crate) const CARET_RECT_JS: &str = r#"return (() => {
       // composition keeps going with a shorter preedit (no new
       // compositionstart).
       st.preeditText = e.data || '';
+      logEv('update', (e.data || '').length);
     }, true);
-    document.addEventListener('compositionend', () => {
+    document.addEventListener('compositionend', (e) => {
       st.composing = false;
       st.preeditText = '';
       st.startRect = null;
+      logEv('end', (e.data || '').length);
+    }, true);
+    // The `input` event is a second source for the current preedit
+    // text: Chrome fires it with inputType 'insertCompositionText'
+    // whenever the preedit changes, including a partial confirm
+    // that leaves a shorter preedit. If a compositionupdate is
+    // ever missing after a partial confirm, the preedit recorded
+    // here still lets the read path below derive the new range
+    // start instead of falling back to the stale start position.
+    document.addEventListener('input', (e) => {
+      if (e.inputType === 'insertCompositionText') {
+        st.preeditText = e.data || '';
+        logEv('input', (e.data || '').length);
+      }
     }, true);
   }
   const st = window.__tvjpIme;
   const el = document.activeElement;
-  if (!el) return null;
+  // Drain the event log (if any) into this result: the Rust side
+  // writes it to the IME log file. Always present (possibly
+  // empty) so callers can rely on the field.
+  const drain = () => (st.log.length ? st.log.splice(0) : []);
+  if (!el) return {log: drain()};
   // During composition the candidate window belongs at the left
   // edge of the conversion range. Prefer the range derived from
   // the current preedit (caret minus preedit length); fall back
   // to the caret position recorded at compositionstart (before
   // the preedit text existed), e.g. before the first
   // compositionupdate or when the preedit text is unknown.
+  let r = null;
   if (st.composing) {
     if (st.preeditText && typeof el.selectionStart === 'number' && !el.isContentEditable) {
       const m = st.measureUpTo(el, el.selectionStart - st.preeditText.length);
-      if (m) return {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight};
+      if (m) r = {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight};
     }
-    if (st.startRect) return st.startRect;
+    if (!r && st.startRect) r = st.startRect;
   }
-  const m = st.measure(el);
-  if (!m) return null;
-  return {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight};
+  if (!r) {
+    const m = st.measure(el);
+    if (!m) return {log: drain()};
+    r = {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight};
+  }
+  // Also report the caret (the preedit's end while composing) and
+  // the composition flag: the Rust side uses the caret to predict
+  // the new range start the moment a commit arrives, before the
+  // next JS poll can confirm it.
+  const caret = st.measure(el);
+  return {x: r.x, y: r.y, w: r.w, h: r.h, vw: r.vw, vh: r.vh, ex: caret ? caret.x : r.x, co: st.composing ? 1 : 0, log: drain()};
 })()"#;
 
 /// The video-state script with a synchronous action run on the main

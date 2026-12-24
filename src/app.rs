@@ -186,6 +186,27 @@ pub struct ViewerApp {
     /// one per ~100 ms while a text input is active). Wayland-only.
     #[cfg(feature = "wayland")]
     ime_caret_last_try: Option<Instant>,
+    /// Char count of the last preedit text forwarded to Chrome
+    /// while a composition is active (None = no composition
+    /// tracked). Wayland-only.
+    #[cfg(feature = "wayland")]
+    ime_preedit_chars: Option<usize>,
+    /// Surface-px x of the caret at the preedit end, from the last
+    /// JS caret eval (None = unknown). Wayland-only.
+    #[cfg(feature = "wayland")]
+    ime_caret_end_x: Option<i32>,
+    /// Whether the last JS caret eval saw an active composition.
+    /// Wayland-only.
+    #[cfg(feature = "wayland")]
+    ime_composing: bool,
+    /// Last surface rect offered to the host IME, for change-only
+    /// logging. Wayland-only.
+    #[cfg(feature = "wayland")]
+    ime_offered_rect: Option<(i32, i32, i32, i32)>,
+    /// IME diagnostic log file (None = disabled / unavailable).
+    /// Wayland-only.
+    #[cfg(feature = "wayland")]
+    ime_log: Option<ImeLog>,
     /// Attempts used for the current dirty volume (cap: 20).
     web_volume_tries: u32,
     /// channels.toml path, for saving audio_mode changes.
@@ -357,6 +378,16 @@ impl ViewerApp {
             ime_caret_rect: None,
             #[cfg(feature = "wayland")]
             ime_caret_last_try: None,
+            #[cfg(feature = "wayland")]
+            ime_preedit_chars: None,
+            #[cfg(feature = "wayland")]
+            ime_caret_end_x: None,
+            #[cfg(feature = "wayland")]
+            ime_composing: false,
+            #[cfg(feature = "wayland")]
+            ime_offered_rect: None,
+            #[cfg(feature = "wayland")]
+            ime_log: ImeLog::open(),
             web_volume_tries: 0,
             config_path,
             genre_filter: "総合".to_string(),
@@ -1654,6 +1685,43 @@ impl ViewerApp {
                     self.ime_caret_rx = None;
                     if let Some(sr) = parse_caret_rect(&v, self.web_size) {
                         self.ime_caret_rect = Some(sr);
+                        // Caret (preedit end) and composition flag,
+                        // for the commit-time prediction below.
+                        let vw = v.get("vw").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        if vw > 0.0 {
+                            if let Some(ex) = v.get("ex").and_then(|v| v.as_f64()) {
+                                self.ime_caret_end_x =
+                                    Some((ex * self.web_size.0 as f64 / vw).round() as i32);
+                            }
+                        }
+                        self.ime_composing = v
+                            .get("co")
+                            .and_then(|v| v.as_i64())
+                            .map(|c| c != 0)
+                            .unwrap_or(false);
+                    }
+                    // Drain the JS composition-event log (kinds,
+                    // lengths and positions only, never the typed
+                    // text) into the IME log file.
+                    if let Some(entries) = v.get("log").and_then(|l| l.as_array()) {
+                        let lines: Vec<String> = entries
+                            .iter()
+                            .filter_map(|e| {
+                                let a = e.as_array()?;
+                                Some(format!(
+                                    "t={} {} dataLen={} valLen={} sel={},{}",
+                                    a.get(0)?.as_i64()?,
+                                    a.get(1)?.as_str()?,
+                                    a.get(2)?.as_i64()?,
+                                    a.get(3)?.as_i64()?,
+                                    a.get(4)?.as_i64()?,
+                                    a.get(5)?.as_i64()?,
+                                ))
+                            })
+                            .collect();
+                        for line in lines {
+                            self.ime_log_line(format!("[ime] js {line}"));
+                        }
                     }
                 }
                 Ok(Err(e)) => {
@@ -1680,6 +1748,77 @@ impl ViewerApp {
                 }
             }
         }
+    }
+
+    /// Write one line to the IME diagnostic log, if enabled.
+    /// (Wayland-only.)
+    #[cfg(feature = "wayland")]
+    fn ime_log_line(&mut self, line: String) {
+        let Some(log) = self.ime_log.as_mut() else {
+            return;
+        };
+        let ms = crate::APP_START.elapsed().as_millis();
+        log.write(&format!("{ms}ms {line}"));
+    }
+
+    /// After a host IME commit of `committed_chars` chars, move the
+    /// offered caret rect to the remaining conversion range's start
+    /// (see `predict_ime_commit_start_x`). Runs in the same frame
+    /// the commit is forwarded to Chrome, so the host IME gets the
+    /// new start before the next JS poll would confirm it.
+    /// (Wayland-only.)
+    #[cfg(feature = "wayland")]
+    fn predict_ime_commit_rect(&mut self, committed_chars: usize) {
+        if !self.ime_composing {
+            return;
+        }
+        let Some(preedit_chars) = self.ime_preedit_chars else {
+            return;
+        };
+        let (Some((sx, sy, sw, sh)), Some(ex)) = (self.ime_caret_rect, self.ime_caret_end_x)
+        else {
+            return;
+        };
+        let Some(nx) =
+            Self::predict_ime_commit_start_x(sx, ex, preedit_chars, committed_chars)
+        else {
+            return;
+        };
+        self.ime_caret_rect = Some((nx, sy, sw, sh));
+        self.ime_log_line(format!(
+            "[ime] predict commit chars={committed_chars} preedit={preedit_chars} start_x {sx}->{nx}"
+        ));
+    }
+
+    /// New preedit-start x after committing the head
+    /// (`committed_chars`) of a composition of `preedit_chars`
+    /// chars spanning `start_x..end_x`: the remaining range starts
+    /// `committed/preedit` of the way along the composition width.
+    /// Returns None when the inputs cannot describe a composition
+    /// (empty preedit/commit, commit longer than the preedit, or a
+    /// non-positive width). CJK conversion segments are full-width,
+    /// so the fraction is exact for the common case; mixed-width
+    /// text is approximate, and the JS poll corrects it ~100 ms
+    /// later either way. (Wayland-only.)
+    #[cfg(feature = "wayland")]
+    fn predict_ime_commit_start_x(
+        start_x: i32,
+        end_x: i32,
+        preedit_chars: usize,
+        committed_chars: usize,
+    ) -> Option<i32> {
+        if preedit_chars == 0 || committed_chars == 0 || committed_chars > preedit_chars {
+            return None;
+        }
+        let w = end_x - start_x;
+        if w <= 0 {
+            return None;
+        }
+        let shift = (w as f64 * committed_chars as f64 / preedit_chars as f64).round() as i32;
+        if shift <= 0 {
+            return None;
+        }
+        Some(start_x + shift)
     }
 
     /// Forward egui pointer/keyboard input over the web tile to CEF.
@@ -1892,10 +2031,35 @@ impl ViewerApp {
                                 // it (text-input-v3: -1, -1).
                                 None => (-1, -1),
                             };
+                            // Track the preedit length: a following
+                            // Commit is its head, so the remaining
+                            // range starts part-way along it (see
+                            // predict_ime_commit_rect).
+                            let nchars = text.chars().count();
+                            self.ime_preedit_chars =
+                                if nchars == 0 { None } else { Some(nchars) };
+                            self.ime_log_line(format!(
+                                "[ime] fwd preedit chars={nchars} cursor=({begin},{end})"
+                            ));
                             server.ime_preedit(text, begin, end);
                         }
-                        ImeEvent::Commit(text) => server.ime_commit(text),
+                        ImeEvent::Commit(text) => {
+                            let nchars = text.chars().count();
+                            // Predict the new range start NOW, in
+                            // the same frame the commit is forwarded:
+                            // the host IME may position its candidate
+                            // window from the rect it already has
+                            // when the preedit updates, and the JS
+                            // poll would only confirm the new start
+                            // ~100 ms later (too late to move it).
+                            self.predict_ime_commit_rect(nchars);
+                            self.ime_log_line(format!("[ime] fwd commit chars={nchars}"));
+                            server.ime_commit(text);
+                        }
                         ImeEvent::DeleteSurrounding { before_chars, after_chars } => {
+                            self.ime_log_line(format!(
+                                "[ime] fwd delete before={before_chars} after={after_chars}"
+                            ));
                             server.ime_delete_surrounding(
                                 before_chars as u32,
                                 after_chars as u32,
@@ -1936,6 +2100,18 @@ impl ViewerApp {
             // tile's top-left corner, as before.
             self.poll_ime_caret_rect();
             let surface_rect = Self::ime_surface_rect(ime_rect, self.ime_caret_rect);
+            if self.ime_offered_rect != Some(surface_rect) {
+                self.ime_offered_rect = Some(surface_rect);
+                let (x, y, w, h) = surface_rect;
+                let src = if ime_rect != (0, 0, 0, 0) {
+                    "chrome"
+                } else if self.ime_caret_rect.is_some() {
+                    "js"
+                } else {
+                    "none"
+                };
+                self.ime_log_line(format!("[ime] offer rect=({x},{y},{w},{h}) src={src}"));
+            }
             let cursor_rect = Self::ime_cursor_rect(rect, self.web_size, surface_rect);
             let purpose = if ime_password {
                 egui::IMEPurpose::Password
@@ -1956,6 +2132,10 @@ impl ViewerApp {
             self.ime_caret_rx = None;
             self.ime_caret_rect = None;
             self.ime_caret_last_try = None;
+            self.ime_preedit_chars = None;
+            self.ime_caret_end_x = None;
+            self.ime_composing = false;
+            self.ime_offered_rect = None;
         }
     }
 
@@ -3022,6 +3202,44 @@ fn parse_caret_rect(v: &serde_json::Value, web_size: (u32, u32)) -> Option<(i32,
     ))
 }
 
+/// Append-only IME diagnostic log (`~/.local/share/tvjp/ime.log`,
+/// disabled with `TVJP_IME_LOG=0`). Lines carry event kinds,
+/// lengths and positions only — never the typed text — so a
+/// reproduction of the candidate-window position can be shared
+/// without leaking what was typed. Fresh log per run; capped at
+/// 512 KiB so a long session cannot fill the disk (a full disk
+/// breaks Chrome session creation). (Wayland-only.)
+#[cfg(feature = "wayland")]
+struct ImeLog {
+    file: std::fs::File,
+    path: std::path::PathBuf,
+}
+#[cfg(feature = "wayland")]
+impl ImeLog {
+    fn open() -> Option<Self> {
+        if std::env::var("TVJP_IME_LOG").map(|v| v == "0").unwrap_or(false) {
+            return None;
+        }
+        let home = std::env::var_os("HOME")?;
+        let dir = std::path::Path::new(&home).join(".local/share/tvjp");
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join("ime.log");
+        let file = std::fs::File::create(&path).ok()?;
+        Some(Self { file, path })
+    }
+    fn write(&mut self, line: &str) {
+        use std::io::Write;
+        if self.file.metadata().map(|m| m.len()).unwrap_or(0) > 512 * 1024 {
+            if let Ok(f) = std::fs::File::create(&self.path) {
+                self.file = f;
+                let _ = writeln!(self.file, "[ime] log truncated (512 KiB cap)");
+            }
+        }
+        let _ = writeln!(self.file, "{line}");
+        let _ = self.file.flush();
+    }
+}
+
 fn key_forwarded_to_chrome(key: egui::Key) -> bool {
     key != egui::Key::F11
 }
@@ -3206,5 +3424,35 @@ mod tests {
         // null / malformed -> None.
         assert_eq!(parse_caret_rect(&json!(null), (1280, 720)), None);
         assert_eq!(parse_caret_rect(&json!({"x": 1.0}), (1280, 720)), None);
+    }
+
+    #[test]
+    #[cfg(feature = "wayland")]
+    fn predict_ime_commit_start_x_moves_to_remaining_range() {
+        use super::ViewerApp;
+        // Composition "漢字" spanning x 224..264 (two full-width
+        // chars): committing the head "漢" (1 of 2) moves the
+        // start half-way along, to the remaining "字".
+        assert_eq!(
+            ViewerApp::predict_ime_commit_start_x(224, 264, 2, 1),
+            Some(244)
+        );
+        // Full commit: the start moves to the composition end
+        // (the caret after the committed text).
+        assert_eq!(
+            ViewerApp::predict_ime_commit_start_x(224, 264, 2, 2),
+            Some(264)
+        );
+        // Three-char preedit, commit one: one third along.
+        assert_eq!(
+            ViewerApp::predict_ime_commit_start_x(100, 160, 3, 1),
+            Some(120)
+        );
+        // Degenerate inputs: no prediction.
+        assert_eq!(ViewerApp::predict_ime_commit_start_x(224, 264, 0, 1), None);
+        assert_eq!(ViewerApp::predict_ime_commit_start_x(224, 264, 2, 0), None);
+        assert_eq!(ViewerApp::predict_ime_commit_start_x(224, 264, 2, 3), None);
+        assert_eq!(ViewerApp::predict_ime_commit_start_x(264, 224, 2, 1), None);
+        assert_eq!(ViewerApp::predict_ime_commit_start_x(224, 224, 2, 1), None);
     }
 }

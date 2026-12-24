@@ -3507,7 +3507,7 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
         // does the composition continue with compositionupdate?
         probe_eval(
             &driver,
-            "window.__tvjpProbeLog=[]; const el=document.getElementById('t'); for (const ty of ['compositionstart','compositionupdate','compositionend']) { el.addEventListener(ty, (e) => { window.__tvjpProbeLog.push([ty, e.data, el.value, el.selectionStart, el.selectionEnd]); }); } return true;",
+            "window.__tvjpProbeLog=[]; const el=document.getElementById('t'); for (const ty of ['compositionstart','compositionupdate','compositionend']) { el.addEventListener(ty, (e) => { window.__tvjpProbeLog.push([ty, e.data, el.value, el.selectionStart, el.selectionEnd]); }); } el.addEventListener('input', (e) => { window.__tvjpProbeLog.push(['input', e.inputType, (e.data || '').length, el.value, el.selectionStart, el.selectionEnd]); }); return true;",
         )
         .await;
         server.ime_preedit("かんじ".to_string(), 0, 9);
@@ -3700,6 +3700,107 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
         }
         server.ime_commit("字".to_string());
         tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // (e) partial confirm WITHOUT a following compositionupdate:
+        // synthetic events only (no text-input-v3 traffic), mimicking
+        // a host IME flow whose new compositionstart carries no data
+        // and whose update never arrives. The DOM is put in the
+        // post-partial-confirm state by hand (value "漢字", caret at
+        // the end of the remaining preedit "字"), then a synthetic
+        // compositionstart and a synthetic `input`
+        // (insertCompositionText, data "字") are dispatched. The JS
+        // must still report the remaining preedit's start (x ~124):
+        // the `input` listener supplies the preedit text that
+        // compositionupdate did not.
+        probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); el.value='漢字'; el.selectionStart=2; el.selectionEnd=2; window.__tvjpProbeLog=[]; return true;",
+        )
+        .await;
+        let caret_e0 = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        eprintln!("PROBE [input] JS caret rect before synthetic composition={caret_e0:?} (want x ~144, caret at end, no composition)");
+        probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); el.dispatchEvent(new CompositionEvent('compositionstart', {data: ''})); return true;",
+        )
+        .await;
+        let caret_e1 = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let ex1 = caret_e1.get("x").and_then(|v| v.as_f64());
+        let log_e1 = caret_e1
+            .get("log")
+            .and_then(|l| l.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| e.as_array()?.get(1)?.as_str().map(|s| s.to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        eprintln!("PROBE [input] JS caret rect after synthetic start, no update={caret_e1:?} (want x 138..150, the stale startRect fallback; log {log_e1:?} with start)");
+        match ex1 {
+            Some(x) if (138.0..150.0).contains(&x) => {}
+            _ => failures.push(format!(
+                "JS caret rect after synthetic start is {caret_e1:?}, want x 138..150 (stale fallback)"
+            )),
+        }
+        if !log_e1.contains(&"start".to_string()) {
+            failures.push(format!(
+                "JS event log after synthetic start is {log_e1:?}, want a start entry"
+            ));
+        }
+        probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); el.dispatchEvent(new InputEvent('input', {inputType: 'insertCompositionText', data: '字'})); return true;",
+        )
+        .await;
+        let caret_e2 = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let ex2 = caret_e2.get("x").and_then(|v| v.as_f64());
+        let eex2 = caret_e2.get("ex").and_then(|v| v.as_f64());
+        let eco2 = caret_e2.get("co").and_then(|v| v.as_i64());
+        let log_e2 = caret_e2
+            .get("log")
+            .and_then(|l| l.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| e.as_array()?.get(1)?.as_str().map(|s| s.to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        eprintln!("PROBE [input] JS caret rect after synthetic input preedit={caret_e2:?} (want x 118..130, ex 138..150, co 1; log {log_e2:?} with input)");
+        match (ex2, eex2, eco2) {
+            (Some(x), Some(ex), Some(co))
+                if (118.0..130.0).contains(&x) && (138.0..150.0).contains(&ex) && co == 1 => {}
+            _ => failures.push(format!(
+                "JS caret rect after synthetic input is {caret_e2:?}, want x 118..130, ex 138..150, co 1"
+            )),
+        }
+        if !log_e2.contains(&"input".to_string()) {
+            failures.push(format!(
+                "JS event log after synthetic input is {log_e2:?}, want an input entry"
+            ));
+        }
+        // (e2) compositionstart WITH data: the start event itself
+        // carries the remaining preedit, with the caret already at
+        // its end. The start handler must derive the range start
+        // from the data length, not the caret.
+        probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); el.dispatchEvent(new CompositionEvent('compositionend', {data: ''})); el.dispatchEvent(new CompositionEvent('compositionstart', {data: '字'})); return true;",
+        )
+        .await;
+        let caret_e3 = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let ex3 = caret_e3.get("x").and_then(|v| v.as_f64());
+        eprintln!("PROBE [input] JS caret rect after synthetic start with data={caret_e3:?} (want x 118..130, the remaining preedit start)");
+        match ex3 {
+            Some(x) if (118.0..130.0).contains(&x) => {}
+            _ => failures.push(format!(
+                "JS caret rect after synthetic start with data is {caret_e3:?}, want x 118..130"
+            )),
+        }
+        probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); el.dispatchEvent(new CompositionEvent('compositionend', {data: ''})); el.value=''; return true;",
+        )
+        .await;
 
         let _ = driver.quit().await;
         let _ = child.kill();
