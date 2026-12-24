@@ -56,8 +56,11 @@ tvjp = ["libtvjp.so"]
 [tool.cibuildwheel]
 # One wheel for every CPython 3.x: the .so is a plain C ABI library
 # with no libpython linkage, and setup.py forces the py3-none tag.
-# Only cp311 is built (the wheel is interpreter-independent).
-build = ["cp311-*"]
+# Only cp311-manylinux_x86_64 is built (the wheel is
+# interpreter-independent). Note: cp311-* would also match musllinux,
+# which a glibc-linked .so cannot satisfy (auditwheel fails the
+# musllinux repair), so the selector is manylinux-only.
+build = ["cp311-manylinux_x86_64"]
 
 [tool.cibuildwheel.linux]
 # manylinux_2_28 (AlmaLinux 8 / glibc 2.28). cibuildwheel runs
