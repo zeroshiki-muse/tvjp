@@ -261,6 +261,12 @@ pub struct Config {
     /// GUI changes save back to channels.toml.
     #[serde(default)]
     pub audio_mode: Option<String>,
+    /// Volume (0.0-1.0, default 1.0) and mute for the current source
+    /// (status-bar slider). GUI changes save back to channels.toml.
+    #[serde(default)]
+    pub volume: Option<f32>,
+    #[serde(default)]
+    pub muted: Option<bool>,
     pub channel: Vec<Channel>,
     /// Internet TV / live streaming channels (CEF). Empty = none.
     #[serde(default)]
@@ -503,6 +509,76 @@ impl Config {
         fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))?;
         Ok(())
     }
+
+    /// Write (or update) the `volume = 0.80` and `muted = false`
+    /// lines in channels.toml, preserving the rest of the file
+    /// byte-for-byte (comments included) — same line-based approach
+    /// as save_audio_mode (no regex: a bad regex once deleted ~1670
+    /// lines from the end of CHANGELOG.md). If a line does not exist,
+    /// insert it after the `audio_mode` line (or the `hwaccel` line,
+    /// or at the end of the file).
+    pub fn save_volume(path: &Path, volume: f32, muted: bool) -> Result<()> {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        let want_volume = format!("volume = {:.2}", volume.clamp(0.0, 1.0));
+        let want_muted = format!("muted = {}", if muted { "true" } else { "false" });
+        let is_key_line = |line: &str, key: &str| {
+            line.trim_start()
+                .strip_prefix(key)
+                .map(|rest| rest.trim_start().starts_with('='))
+                .unwrap_or(false)
+        };
+        let mut out: Vec<String> = Vec::new();
+        let mut done_volume = false;
+        let mut done_muted = false;
+        for line in text.lines() {
+            if !done_volume && is_key_line(line, "volume") {
+                out.push(want_volume.clone());
+                done_volume = true;
+            } else if !done_muted && is_key_line(line, "muted") {
+                out.push(want_muted.clone());
+                done_muted = true;
+            } else {
+                out.push(line.to_string());
+            }
+        }
+        // Insert any missing line after the `audio_mode` line, else
+        // after the `hwaccel` line, else at the end.
+        for (done, want) in [(&mut done_volume, &want_volume), (&mut done_muted, &want_muted)] {
+            if *done {
+                continue;
+            }
+            let mut inserted = false;
+            let mut out2: Vec<String> = Vec::new();
+            for line in out {
+                out2.push(line.clone());
+                if !inserted && is_key_line(&line, "audio_mode") {
+                    out2.push((*want).clone());
+                    inserted = true;
+                }
+            }
+            if !inserted {
+                let mut out3: Vec<String> = Vec::new();
+                for line in out2 {
+                    out3.push(line.clone());
+                    if !inserted && line.trim_start().starts_with("hwaccel") {
+                        out3.push((*want).clone());
+                        inserted = true;
+                    }
+                }
+                if !inserted {
+                    out3.push((*want).clone());
+                }
+                out2 = out3;
+            }
+            out = out2;
+            *done = true;
+        }
+        let mut text = out.join("\n");
+        text.push('\n');
+        fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -706,6 +782,8 @@ mod tests {
             hwaccel: None,
             audio_delay_ms: None,
             audio_mode: None,
+            volume: None,
+            muted: None,
             channel: vec![
                 Channel {
                     id: "ch18".to_string(),
@@ -806,5 +884,66 @@ mod tests {
         let mut cfg = cfg;
         cfg.web[0].backend = Some("cef".to_string());
         assert!(!cfg.channels_in_genre("総合")[2].is_headless_playable());
+    }
+
+    #[test]
+    fn save_volume_updates_lines_in_place() {
+        let s = Scratch::new("save_volume_update");
+        let p = s.cwd().join("channels.toml");
+        s.write(
+            &p,
+            "# comment\nhwaccel = \"none\"\naudio_mode = \"stereo\"\nvolume = 1.00\nmuted = false\n",
+        );
+        Config::save_volume(&p, 0.5, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            "# comment\nhwaccel = \"none\"\naudio_mode = \"stereo\"\nvolume = 0.50\nmuted = true\n"
+        );
+        // A second save rewrites the same lines, nothing else moves.
+        Config::save_volume(&p, 0.8, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            "# comment\nhwaccel = \"none\"\naudio_mode = \"stereo\"\nvolume = 0.80\nmuted = false\n"
+        );
+    }
+
+    #[test]
+    fn save_volume_inserts_missing_lines() {
+        let s = Scratch::new("save_volume_insert");
+        let p = s.cwd().join("channels.toml");
+        s.write(&p, "hwaccel = \"none\"\naudio_mode = \"main\"\n");
+        Config::save_volume(&p, 0.25, true).unwrap();
+        // Both lines are inserted after `audio_mode`; the second
+        // insert lands right after it, so `muted` precedes `volume`.
+        // Order is irrelevant to TOML; both lines must be present.
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            "hwaccel = \"none\"\naudio_mode = \"main\"\nmuted = true\nvolume = 0.25\n"
+        );
+        // No audio_mode / hwaccel line: appended at the end.
+        let p2 = s.cwd().join("channels2.toml");
+        s.write(&p2, "# only a comment\n");
+        Config::save_volume(&p2, 1.0, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(&p2).unwrap(),
+            "# only a comment\nvolume = 1.00\nmuted = false\n"
+        );
+    }
+
+    #[test]
+    fn save_volume_clamps_and_parses_back() {
+        let s = Scratch::new("save_volume_clamp");
+        let p = s.cwd().join("channels.toml");
+        s.write(&p, "");
+        Config::save_volume(&p, 1.5, false).unwrap();
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(text.contains("volume = 1.00"), "{text}");
+        // The written file parses as a Config with the saved values.
+        let cfg_text = format!(
+            "{text}[[channel]]\nid = \"ch27\"\nname = \"NHK\"\nfreq_mhz = 557.142857\n"
+        );
+        let cfg: Config = toml::from_str(&cfg_text).unwrap();
+        assert_eq!(cfg.volume, Some(1.0));
+        assert_eq!(cfg.muted, Some(false));
     }
 }

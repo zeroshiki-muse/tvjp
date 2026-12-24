@@ -157,6 +157,23 @@ pub struct ViewerApp {
     /// Which audio channel(s) to play (GUI radio buttons; saved to
     /// channels.toml on change). Applied per chunk in drain_events.
     audio_mode: AudioMode,
+    /// Volume (0.0-1.0) and mute for the current source (status-bar
+    /// slider; saved to channels.toml on change). 1seg: in-process
+    /// gain in the cpal callback (AudioOutput). Web (Chrome): the
+    /// page's main `<video>` volume/muted, applied via
+    /// ChromeBackend::set_video_volume_async (see poll_web_volume).
+    volume: f32,
+    muted: bool,
+    /// The web video still needs the slider's volume/muted applied
+    /// (set on channel start and on every slider/mute change;
+    /// cleared once the returned video state matches).
+    web_volume_dirty: bool,
+    /// In-flight async volume apply (None = none running).
+    web_volume_rx: Option<std::sync::mpsc::Receiver<anyhow::Result<serde_json::Value>>>,
+    /// When the last volume-apply attempt was launched (1/s throttle).
+    web_volume_last_try: Option<Instant>,
+    /// Attempts used for the current dirty volume (cap: 20).
+    web_volume_tries: u32,
     /// channels.toml path, for saving audio_mode changes.
     config_path: std::path::PathBuf,
     /// Selected genre filter (default "総合").
@@ -204,6 +221,22 @@ impl ViewerApp {
                 }
             },
         };
+        // Volume / mute from channels.toml (1.0 / false defaults; an
+        // out-of-range or non-finite volume warns and clamps).
+        let volume = match config.volume {
+            None => 1.0,
+            Some(v) if v.is_finite() => {
+                if !(0.0..=1.0).contains(&v) {
+                    log::warn!("volume {v} in channels.toml out of range, clamping to 0.0-1.0");
+                }
+                v.clamp(0.0, 1.0)
+            }
+            Some(v) => {
+                log::warn!("volume {v} in channels.toml is not finite, using 1.0");
+                1.0
+            }
+        };
+        let muted = config.muted.unwrap_or(false);
         let mut app = Self {
             config: config.clone(),
             receiver: None,
@@ -270,6 +303,12 @@ impl ViewerApp {
             audio_rate: 48000,
             audio_channels: 2,
             audio_mode,
+            volume,
+            muted,
+            web_volume_dirty: false,
+            web_volume_rx: None,
+            web_volume_last_try: None,
+            web_volume_tries: 0,
             config_path,
             genre_filter: "総合".to_string(),
             refresh_running: false,
@@ -290,6 +329,12 @@ impl ViewerApp {
                 log::warn!("audio unavailable, video only: {e:#}");
                 app.status = format!("音声なし: {e:#}");
             }
+        }
+        // Apply the saved volume/mute to the 1seg output (no-op when
+        // there is no audio device).
+        if let Some(a) = &app.audio {
+            a.volume.set_volume(app.volume);
+            a.volume.set_muted(app.muted);
         }
         if let Some(path) = file_mode {
             app.start_file(&path);
@@ -544,6 +589,10 @@ impl ViewerApp {
         } else {
             format!("Chrome: {} {} (タイルに表示)", channel.id, channel.name)
         };
+        // The new page has no video yet: mark the volume for
+        // application once it mounts (poll_web_volume retries).
+        self.web_volume_dirty = true;
+        self.web_volume_tries = 0;
         log::info!("chrome channel -> {} {}", channel.id, channel.url);
     }
 
@@ -846,6 +895,10 @@ impl ViewerApp {
         if let Some(web) = &self.web {
             web.load_url("about:blank");
         }
+        // A pending web-volume apply belongs to the old page.
+        self.web_volume_dirty = false;
+        self.web_volume_rx = None;
+        self.web_volume_tries = 0;
         self.current_web = None;
         self.web_texture = None;
         self.web_size = (0, 0);
@@ -858,6 +911,99 @@ impl ViewerApp {
         if close_external {
             self.close_chrome();
             self.close_servo();
+        }
+    }
+
+    /// Apply the current volume/muted to the playing source: the
+    /// 1seg output takes it at once (in-process cpal gain), and a
+    /// Chrome channel is marked for (re-)application by
+    /// poll_web_volume (the video may not exist yet, and the player
+    /// driver unmutes once after play() resolves).
+    fn apply_volume(&mut self) {
+        if let Some(a) = &self.audio {
+            a.volume.set_volume(self.volume);
+            a.volume.set_muted(self.muted);
+        }
+        if self.is_chrome_channel() {
+            self.web_volume_dirty = true;
+            self.web_volume_tries = 0;
+        }
+    }
+
+    /// Save the current volume/muted to channels.toml (line-based,
+    /// like the audio-mode save). Failures warn in the status line
+    /// instead of crashing.
+    fn save_volume_setting(&mut self) {
+        if let Err(e) = Config::save_volume(&self.config_path, self.volume, self.muted) {
+            log::warn!("cannot save volume: {e:#}");
+            self.status = format!("音量の保存に失敗: {e:#}");
+        }
+    }
+
+    /// Drive the pending web-volume apply (called from logic() while
+    /// a Chrome channel is playing): launch an async eval at most
+    /// once a second, and clear the dirty flag once the returned
+    /// video state matches the request. Gives up after 20 tries
+    /// (e.g. a page whose player keeps re-asserting its own volume)
+    /// and says so in the status line.
+    fn poll_web_volume(&mut self) {
+        // A reply arrived: check it against the request.
+        let mut reply: Option<anyhow::Result<serde_json::Value>> = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.web_volume_rx {
+            match rx.try_recv() {
+                Ok(v) => reply = Some(v),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => disconnected = true,
+            }
+        }
+        if disconnected || reply.is_some() {
+            self.web_volume_rx = None;
+        }
+        if let Some(res) = reply {
+            match res {
+                Ok(v) => {
+                    let exists = v.get("exists").and_then(|x| x.as_bool()) == Some(true);
+                    let vol_ok = v
+                        .get("volume")
+                        .and_then(|x| x.as_f64())
+                        .map_or(false, |x| (x - self.volume as f64).abs() < 0.02);
+                    let mute_ok =
+                        v.get("muted").and_then(|x| x.as_bool()) == Some(self.muted);
+                    if exists && vol_ok && mute_ok {
+                        self.web_volume_dirty = false;
+                        self.web_volume_tries = 0;
+                    }
+                    // Else: keep dirty; the next attempt retries.
+                }
+                Err(e) => {
+                    log::debug!("web volume apply failed: {e:#}");
+                }
+            }
+        }
+        if self.web_volume_dirty && self.web_volume_rx.is_none() {
+            let due = match self.web_volume_last_try {
+                None => true,
+                Some(t) => t.elapsed() >= Duration::from_secs(1),
+            };
+            if due {
+                if self.web_volume_tries >= 20 {
+                    self.web_volume_dirty = false;
+                    self.web_volume_tries = 0;
+                    log::warn!("web volume: giving up after 20 tries");
+                    self.status = "音量の反映に失敗しました".to_string();
+                    return;
+                }
+                let rx = self
+                    .chrome
+                    .as_ref()
+                    .map(|c| c.set_video_volume_async(self.volume as f64, self.muted));
+                if let Some(rx) = rx {
+                    self.web_volume_rx = Some(rx);
+                    self.web_volume_last_try = Some(Instant::now());
+                    self.web_volume_tries += 1;
+                }
+            }
         }
     }
 
@@ -1725,6 +1871,8 @@ impl ViewerApp {
             "status": self.status,
             "genre_filter": self.genre_filter,
             "audio_mode": self.audio_mode.as_str(),
+            "volume": self.volume,
+            "muted": self.muted,
             "hwaccel": format!("{:?}", self.hwaccel),
             "channel_1seg": self.current.as_ref().map(|c| serde_json::json!({"id": c.id, "name": c.name})),
             "channel_web": self.current_web.as_ref().map(|w| serde_json::json!({"id": w.id, "name": w.name})),
@@ -1903,6 +2051,11 @@ impl eframe::App for ViewerApp {
                     }
                 }
             }
+        }
+        // Web volume: apply the slider's volume/muted to the page's
+        // main <video> (see poll_web_volume).
+        if self.is_chrome_channel() {
+            self.poll_web_volume();
         }
         // Channel refresh: apply the background thread's result
         // (new config + summary, or an error).
@@ -2211,6 +2364,32 @@ impl eframe::App for ViewerApp {
                 if self.file_mode.is_some() {
                     ui.separator();
                     ui.label("(ファイル再生)");
+                }
+            });
+            // Volume for the current source (item 5): slider 0-100%
+            // + mute toggle. 1seg takes it at once (cpal gain); a
+            // Chrome channel applies it to the page's main <video>
+            // (poll_web_volume). CEF / Servo backends have no volume
+            // path, so the value is stored but has no effect there
+            // (see SPEC.md).
+            ui.horizontal(|ui| {
+                ui.label("音量:");
+                let mut pct = self.volume * 100.0;
+                let resp = ui.add(
+                    egui::Slider::new(&mut pct, 0.0..=100.0)
+                        .suffix("%")
+                        .fixed_decimals(0),
+                );
+                if resp.changed() {
+                    self.volume = (pct / 100.0).clamp(0.0, 1.0);
+                    self.apply_volume();
+                }
+                if resp.drag_stopped() {
+                    self.save_volume_setting();
+                }
+                if ui.toggle_value(&mut self.muted, "ミュート").changed() {
+                    self.apply_volume();
+                    self.save_volume_setting();
                 }
             });
         });

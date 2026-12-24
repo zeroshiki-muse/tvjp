@@ -25,10 +25,77 @@ use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Stream, StreamConfig};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
+
+/// Shared volume / mute state for the 1seg audio output (the
+/// status-bar slider). The cpal callback reads it once per
+/// invocation and scales the samples it feeds to the device, so the
+/// change takes effect on the samples already queued, with no
+/// PipeWire / wpctl dependency: the gain lives in this process,
+/// which is what makes it robust (no sink-input id to match, no
+/// external tool to spawn per slider tick).
+#[derive(Clone)]
+pub struct VolumeGain {
+    volume: Arc<AtomicU32>,
+    muted: Arc<AtomicBool>,
+}
+
+impl VolumeGain {
+    pub fn new() -> Self {
+        Self {
+            volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            muted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Set the volume (0.0-1.0, clamped).
+    pub fn set_volume(&self, volume: f32) {
+        self.volume
+            .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.volume.load(Ordering::Relaxed))
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
+    /// Gain actually applied to samples: 0.0 when muted, else the
+    /// volume.
+    pub fn effective_gain(&self) -> f32 {
+        if self.is_muted() {
+            0.0
+        } else {
+            self.volume()
+        }
+    }
+}
+
+impl Default for VolumeGain {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Scale interleaved PCM samples in place by `gain` (0.0 = silence).
+/// A gain of exactly 1.0 is a no-op, so full volume costs nothing.
+pub fn apply_gain(samples: &mut [f32], gain: f32) {
+    if gain == 1.0 {
+        return;
+    }
+    for s in samples.iter_mut() {
+        *s *= gain;
+    }
+}
 
 pub struct AudioOutput {
     _stream: Stream,
@@ -51,6 +118,8 @@ pub struct AudioOutput {
     /// Samples per cpal callback invocation (period size); a proxy for
     /// the ALSA/PipeWire output buffer.
     period: Arc<std::sync::atomic::AtomicUsize>,
+    /// Volume / mute for the 1seg output (status-bar slider).
+    pub volume: VolumeGain,
 }
 
 impl AudioOutput {
@@ -68,6 +137,7 @@ impl AudioOutput {
         let popped = Arc::new(AtomicU64::new(0));
         let skipped = Arc::new(AtomicU64::new(0));
         let period = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let volume = VolumeGain::new();
 
         let mut candidates: Vec<StreamConfig> = vec![StreamConfig {
             channels: 2,
@@ -89,16 +159,21 @@ impl AudioOutput {
             let consumed_cb = consumed.clone();
             let popped_cb = popped.clone();
             let period_cb = period.clone();
+            let volume_cb = volume.clone();
             let stream = device.build_output_stream(
                 config.clone(),
                 move |data: &mut [f32], _| {
                     period_cb.store(data.len(), Ordering::Relaxed);
+                    // Gain for this callback invocation (one load, so a
+                    // slider move mid-callback never mixes two gains
+                    // inside one period).
+                    let gain = volume_cb.effective_gain();
                     let mut b = buf.lock().unwrap();
                     let mut popped = 0usize;
                     for sample in data.iter_mut() {
                         match b.pop_front() {
                             Some(v) => {
-                                *sample = v;
+                                *sample = v * gain;
                                 popped += 1;
                             }
                             None => *sample = 0.0,
@@ -158,6 +233,7 @@ impl AudioOutput {
                             popped,
                             skipped,
                             period,
+                            volume,
                         },
                         tx,
                     ));
@@ -303,7 +379,7 @@ impl AudioMode {
 
 #[cfg(test)]
 mod tests {
-    use super::AudioMode;
+    use super::{apply_gain, AudioMode, VolumeGain};
 
     #[test]
     fn mode_routing() {
@@ -321,6 +397,50 @@ mod tests {
         // Mono input is left alone.
         let mut s = [0.3f32, -0.3];
         AudioMode::Main.apply(&mut s, 1);
+        assert_eq!(s, [0.3, -0.3]);
+    }
+
+    #[test]
+    fn volume_gain_clamp_and_mute() {
+        let g = VolumeGain::new();
+        // Default is full volume, unmuted.
+        assert_eq!(g.volume(), 1.0);
+        assert!(!g.is_muted());
+        assert_eq!(g.effective_gain(), 1.0);
+        // Volume clamps to 0.0-1.0.
+        g.set_volume(0.5);
+        assert_eq!(g.volume(), 0.5);
+        assert_eq!(g.effective_gain(), 0.5);
+        g.set_volume(1.5);
+        assert_eq!(g.volume(), 1.0);
+        g.set_volume(-0.25);
+        assert_eq!(g.volume(), 0.0);
+        // Mute silences regardless of volume; unmute restores it.
+        g.set_volume(0.7);
+        g.set_muted(true);
+        assert!(g.is_muted());
+        assert_eq!(g.effective_gain(), 0.0);
+        g.set_muted(false);
+        assert_eq!(g.effective_gain(), 0.7);
+        // A clone shares the same state (the cpal callback holds one).
+        let g2 = g.clone();
+        g2.set_volume(0.25);
+        assert_eq!(g.volume(), 0.25);
+    }
+
+    #[test]
+    fn apply_gain_scales_and_silences() {
+        // Half volume halves every sample.
+        let mut s = [0.4f32, -0.8, 0.0, 1.0];
+        apply_gain(&mut s, 0.5);
+        assert_eq!(s, [0.2, -0.4, 0.0, 0.5]);
+        // Mute (gain 0.0) silences.
+        let mut s = [0.4f32, -0.8];
+        apply_gain(&mut s, 0.0);
+        assert_eq!(s, [0.0, 0.0]);
+        // Full volume is a no-op (bit-identical).
+        let mut s = [0.3f32, -0.3];
+        apply_gain(&mut s, 1.0);
         assert_eq!(s, [0.3, -0.3]);
     }
 

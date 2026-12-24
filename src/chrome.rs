@@ -1095,6 +1095,55 @@ impl ChromeBackend {
             .context("chrome eval_async timed out")?
     }
 
+    /// Set the main `<video>`'s volume (0.0-1.0, clamped) and muted
+    /// flag (blocking, up to `timeout`). Returns the video state
+    /// afterwards, with the *actual* `volume` / `muted`: a player can
+    /// re-apply its own state, so the caller checks the returned
+    /// state instead of assuming the request stuck. No video yet is
+    /// `{"exists": false}` (the caller retries). Same mechanism as
+    /// the FFI `tvjp_play_volume` / `tvjp_play_mute`.
+    pub fn set_video_volume(&self, volume: f64, muted: bool, timeout: Duration) -> Result<Value> {
+        self.eval(&video_volume_script(volume, muted), timeout)
+    }
+
+    /// Fire-and-forget volume apply for the GUI: the blocking eval
+    /// runs on a spawned thread (the driver thread may be busy with a
+    /// navigation, and the UI thread must never block on it) and the
+    /// result arrives on the returned channel. The GUI polls it and
+    /// retries while the returned state does not match the request:
+    /// the page may not have a video yet, and the player driver
+    /// unmutes once ~500 ms after play() resolves, which would undo
+    /// a mute applied too early.
+    pub fn set_video_volume_async(
+        &self,
+        volume: f64,
+        muted: bool,
+    ) -> std::sync::mpsc::Receiver<Result<Value>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cmd_tx = self.tx.clone();
+        let script = video_volume_script(volume, muted);
+        std::thread::spawn(move || {
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Result<Value>>();
+            // recv_timeout yields the *sent* Result, so the outer
+            // `?` unwraps the channel result and the tail is the
+            // inner video-state Result (no double wrap: an earlier
+            // form returned Result<Result<Value>> and did not compile).
+            let res: Result<Value> = (|| -> Result<Value> {
+                cmd_tx
+                    .send(ChromeCmd::Eval {
+                        script,
+                        reply: reply_tx,
+                    })
+                    .context("chrome driver thread is gone")?;
+                reply_rx
+                    .recv_timeout(Duration::from_secs(15))
+                    .context("chrome eval timed out")?
+            })();
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
     /// Click the first <video> element (blocking, up to `timeout`).
     /// Returns whether one was found and clicked.
     pub fn click_video(&self, timeout: Duration) -> Result<bool> {
@@ -1182,6 +1231,45 @@ impl Drop for ChromeBackend {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// JS: set the volume / muted flag on the page's main `<video>` and
+/// return its state afterwards. The main-video selection rule mirrors
+/// ffi.rs `VIDEO_STATE_JS` (largest video over 100x100 px), and the
+/// returned shape matches it (`exists` / `paused` / `muted` /
+/// `volume` / ...). `{VOLUME}` / `{MUTED}` are substituted by
+/// `video_volume_script` (string substitution, not format!: the JS
+/// braces would need escaping in a format string).
+const VIDEO_VOLUME_JS: &str = r#"return (() => {
+  const vs = Array.from(document.querySelectorAll('video')).filter(v => {
+    const r = v.getBoundingClientRect();
+    return r.width > 100 && r.height > 100;
+  });
+  if (!vs.length) return {exists: false};
+  vs.sort((a, b) => {
+    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+    return (rb.width * rb.height) - (ra.width * ra.height);
+  });
+  const v = vs[0];
+  v.volume = {VOLUME};
+  v.muted = {MUTED};
+  const r = v.getBoundingClientRect();
+  return {exists: true, paused: v.paused, muted: v.muted, volume: v.volume,
+    currentTime: v.currentTime, duration: v.duration,
+    readyState: v.readyState, width: r.width, height: r.height};
+})()"#;
+
+/// Build the volume script for `volume` (0.0-1.0, clamped; a
+/// non-finite value means full volume) and `muted`.
+fn video_volume_script(volume: f64, muted: bool) -> String {
+    let clamped = if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    VIDEO_VOLUME_JS
+        .replacen("{VOLUME}", &format!("{clamped}"), 1)
+        .replacen("{MUTED}", if muted { "true" } else { "false" }, 1)
 }
 
 fn set_error(state: &Arc<Mutex<ChromeState>>, err: String) {
@@ -3523,6 +3611,21 @@ mod tests {
     }
 
     #[test]
+    fn video_volume_script_contents() {
+        let s = video_volume_script(0.3, false);
+        assert!(s.contains("querySelectorAll('video')"));
+        assert!(s.contains("v.volume = 0.3;"));
+        assert!(s.contains("v.muted = false;"));
+        assert!(s.contains("exists: false"));
+        assert!(s.contains("volume: v.volume"));
+        // Clamping + non-finite.
+        assert!(video_volume_script(1.5, true).contains("v.volume = 1;"));
+        assert!(video_volume_script(-0.5, false).contains("v.volume = 0;"));
+        assert!(video_volume_script(f64::NAN, false).contains("v.volume = 1;"));
+        assert!(video_volume_script(0.8, true).contains("v.muted = true;"));
+    }
+
+    #[test]
     fn chrome_version_parse() {
         assert_eq!(
             parse_version("Google Chrome 159.0.8154.58"),
@@ -4306,6 +4409,106 @@ mod tests {
     }
 
     /// Auto-play + in-window fullscreen, one channel per service.
+    /// Web volume end-to-end: the GUI slider's `set_video_volume`
+    /// (main `<video>` volume / muted) on a real playing channel.
+    /// Ignored by default: needs a display (Xvfb), google-chrome +
+    /// chromedriver, and network; takes a few minutes. Run with:
+    ///   xvfb-run -a cargo test --release -- --ignored chrome_video_volume
+    #[test]
+    #[ignore]
+    fn chrome_video_volume() {
+        assert!(
+            available(),
+            "selenium-chrome backend unavailable (need google-chrome + chromedriver)"
+        );
+        let profile = std::env::temp_dir().join("tvjp-chrome-volume-test");
+        let _ = std::fs::remove_dir_all(&profile);
+        let mut backend =
+            ChromeBackend::start_with_profile(profile.clone()).expect("ChromeBackend::start");
+        let config =
+            crate::config::Config::load(std::path::Path::new("channels.toml"))
+                .expect("load channels.toml");
+        let w = config
+            .web
+            .iter()
+            .find(|w| w.id == "abema-news")
+            .expect("abema-news channel missing from channels.toml");
+        let ua = w.user_agent.as_deref().and_then(|spec| {
+            let def = default_user_agent().unwrap_or_default();
+            crate::web::resolve_user_agent(spec, &def)
+        });
+        backend.navigate(&w.url, ua.as_deref());
+        wait_landing(&backend, &w.url);
+        // ABEMA shows a free-viewing questionnaire (age + gender)
+        // before the player mounts. Answer it with a dummy adult
+        // profile (no account involved). (Same block as the DRM test.)
+        std::thread::sleep(Duration::from_secs(3));
+        let _ = backend.eval(
+            r#"return (() => { const b = Array.from(document.querySelectorAll('button')).find(x => x.textContent.trim() === '視聴する'); if (b) b.click(); return !!b; })()"#,
+            Duration::from_secs(30),
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        let answered = backend
+            .eval(
+                r#"return (() => {
+                    const d = document.querySelector('[role=dialog], dialog');
+                    if (!d) return 'no-dialog';
+                    const age = d.querySelector('input[name=age]');
+                    if (age) {
+                        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                        setter.call(age, '30');
+                        age.dispatchEvent(new Event('input', {bubbles: true}));
+                    }
+                    const g = d.querySelector('input[type=radio]');
+                    if (g) g.click();
+                    const go = Array.from(d.querySelectorAll('button')).find(b => b.textContent.includes('回答して視聴する'));
+                    if (go) { go.click(); return 'answered'; }
+                    return 'no-submit';
+                })()"#,
+                Duration::from_secs(30),
+            )
+            .expect("abema questionnaire eval failed");
+        eprintln!("abema questionnaire: {answered}");
+        std::thread::sleep(Duration::from_secs(5));
+        // `is_tver = false`: ABEMA has no episode-play wait phase.
+        let playing = poll_main_video(&backend, Duration::from_secs(150), false);
+        assert!(playing, "abema-news: no playing video in 150 s");
+        // Volume 0.3, unmuted: the returned state is the *actual*
+        // state, so this asserts the set stuck.
+        let v = backend
+            .set_video_volume(0.3, false, Duration::from_secs(30))
+            .expect("set_video_volume(0.3, false) failed");
+        eprintln!("volume 0.3: {v}");
+        assert_eq!(v.get("exists").and_then(|x| x.as_bool()), Some(true));
+        assert!(
+            (v.get("volume").and_then(|x| x.as_f64()).unwrap_or(-1.0) - 0.3).abs() < 0.02,
+            "volume did not stick: {v}"
+        );
+        assert_eq!(v.get("muted").and_then(|x| x.as_bool()), Some(false));
+        // Mute keeps the volume and flips muted.
+        let v = backend
+            .set_video_volume(0.3, true, Duration::from_secs(30))
+            .expect("set_video_volume(0.3, true) failed");
+        eprintln!("mute: {v}");
+        assert_eq!(v.get("muted").and_then(|x| x.as_bool()), Some(true));
+        assert!(
+            (v.get("volume").and_then(|x| x.as_f64()).unwrap_or(-1.0) - 0.3).abs() < 0.02,
+            "mute changed the volume: {v}"
+        );
+        // Restore 0.8 unmuted.
+        let v = backend
+            .set_video_volume(0.8, false, Duration::from_secs(30))
+            .expect("set_video_volume(0.8, false) failed");
+        eprintln!("volume 0.8: {v}");
+        assert!(
+            (v.get("volume").and_then(|x| x.as_f64()).unwrap_or(-1.0) - 0.8).abs() < 0.02,
+            "volume did not stick: {v}"
+        );
+        assert_eq!(v.get("muted").and_then(|x| x.as_bool()), Some(false));
+        backend.close();
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
     /// Ignored by default: needs a display (Xvfb), google-chrome +
     /// chromedriver, and network; takes minutes. Run with:
     ///   xvfb-run -a cargo test --release -- --ignored chrome_autoplay
