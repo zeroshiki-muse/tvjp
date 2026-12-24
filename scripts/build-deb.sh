@@ -69,8 +69,10 @@ fi
 
 BIN="$REPO/target/release/tvjp"
 LIB="$REPO/target/release/libtv_player.so"
+LIBTVJP="$REPO/target/release/libtvjp.so"
 [ -x "$BIN" ] || { echo "error: $BIN not found (run without --skip-build)" >&2; exit 1; }
 [ -f "$LIB" ] || { echo "error: $LIB not found (cargo build --workspace is required)" >&2; exit 1; }
+[ -f "$LIBTVJP" ] || { echo "error: $LIBTVJP not found (cargo build --workspace is required)" >&2; exit 1; }
 # NOTE: chromedriver is NOT bundled in the .deb (2026-12-19 decision:
 # the browser version varies by environment, so a bundled driver may
 # not match the user's Chrome). The app downloads the matching driver
@@ -94,7 +96,13 @@ if [ "$lib_home_count" -gt 0 ]; then
     strings "$LIB" | grep "/home/" | sort -u | head -5 >&2
     exit 1
 fi
-echo "   ok: no /home/... strings in tvjp / libtv_player.so"
+libtvjp_home_count="$(strings "$LIBTVJP" | grep -c "/home/" || true)"
+if [ "$libtvjp_home_count" -gt 0 ]; then
+    echo "error: $LIBTVJP still contains /home/... strings ($libtvjp_home_count)" >&2
+    strings "$LIBTVJP" | grep "/home/" | sort -u | head -5 >&2
+    exit 1
+fi
+echo "   ok: no /home/... strings in tvjp / libtv_player.so / libtvjp.so"
 
 mkdir -p "$OUT"
 STAGE_TVJP="$OUT/stage-tvjp"
@@ -106,6 +114,7 @@ echo "-- stage tvjp"
 install -Dm755 "$BIN" "$STAGE_TVJP/usr/bin/tvjp"
 ln -s tvjp "$STAGE_TVJP/usr/bin/tv-viewer"
 install -Dm755 "$LIB" "$STAGE_TVJP/usr/lib/tvjp/libtv_player.so"
+install -Dm755 "$LIBTVJP" "$STAGE_TVJP/usr/lib/tvjp/libtvjp.so"
 install -Dm644 "$REPO/tvjp.desktop" "$STAGE_TVJP/usr/share/applications/tvjp.desktop"
 install -Dm644 "$REPO/assets/tvjp.svg" "$STAGE_TVJP/usr/share/icons/hicolor/scalable/apps/tvjp.svg"
 install -Dm644 "$REPO/channels.toml" "$STAGE_TVJP/usr/share/tvjp/channels.toml"
@@ -258,7 +267,7 @@ echo "-- verify: no personal paths / hostname in staged text files"
 # personal path or hostname literal appears in this script. Docs use
 # "$HOME" as a placeholder for the home dir, which the expanded $HOME
 # pattern does not match.
-if grep -rIn -e "$HOME" -e "$(hostname)" "$STAGE_TVJP" "$STAGE_DEBUG" --exclude="tvjp" --exclude="libtv_player.so" --exclude="tvjp-gui-debug" 2>/dev/null; then
+if grep -rIn -e "$HOME" -e "$(hostname)" "$STAGE_TVJP" "$STAGE_DEBUG" --exclude="tvjp" --exclude="libtv_player.so" --exclude="libtvjp.so" --exclude="tvjp-gui-debug" 2>/dev/null; then
     echo "error: personal paths found in staged files" >&2
     exit 1
 fi

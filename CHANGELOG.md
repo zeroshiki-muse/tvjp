@@ -1,5 +1,16 @@
 # CHANGELOG — TVJP 開発の経緯
 
+## 共有ライブラリ化と Python API (項目3、2026-12-19)
+
+- 2026-12-19 の指示の項目3を 2026-12-24 に実装した。`tvjp` バイナリを薄いラッパーにし、アプリの大部分を共有ライブラリに移して、Python API を付けた。
+- 構成: `src/lib.rs` がライブラリクレート (旧 `src/main.rs` の全内容。`main()` は公開関数 `run()` に)、`src/main.rs` は `tvjp::run()` を呼ぶだけ。`Cargo.toml` の `[lib]` は `crate-type = ["rlib", "cdylib"]`。C ABI は `src/ffi.rs` (`tvjp_*` 関数群)、Python ラッパーは `python/tvjp.py` (ctypes、純 Python)。検証スクリプトは `python/check_api.py`。
+- 提供形態は (a) rlib + cdylib を選択 (バイナリが libtvjp.so を動的リンクする (b) は不採用)。バイナリは rlib を静的にリンクして自己完結を維持し、CLI の起動経路を変えない。`.so` は Python 用にだけ提供する。`ldd` でバイナリが `libtvjp.so` も `libav*` もリンクしないことを確認した。
+- バインディングは C ABI + ctypes を選択 (PyO3 / maturin は不採用)。Python 開発ヘッダも maturin も不要で、同じ `.so` がどの CPython 3.x でも使える。項目4 (pip wheel) は `.so` + 純 Python ラッパーを運ぶだけで、インストール時のコンパイルが不要。
+- Python API: バージョン、チャンネル一覧、診断情報、Wayland 状態、chromedriver、チャンネル更新、ヘッドレス再生 (開始・状態・JS 実行・停止)。再生はセッションごとの使い捨て Chrome プロファイルで行い、GUI のプロファイルや再生中の GUI 再生に触れない。1seg の再生は GUI が必要なため Python API ではエラーになる。
+- インストール: `make install` と deb は `libtvjp.so` を `libtv_player.so` と同じ `$(PREFIX)/lib/tvjp/` (deb では `/usr/lib/tvjp/`) に入れる。`build-deb.sh` も更新した (個人パス検査の対象にも追加)。
+- 検証: `cargo build --workspace --release` 成功 (既定・wayland あり、警告なし)。`cargo build --workspace --release --no-default-features` も成功。`cargo test --workspace --release` は 72 passed (tvjp、新規 FFI 7 件を含む) + 2 passed (tv-player)、0 failed。`--no-default-features` のテストは 69 passed、0 failed。録画 ch27 TS ヘッドレス復号は 424 フレーム。Python API は `python3 python/check_api.py` が全チェック PASS (`--play abema-news` でヘッドレス再生も確認: `<video>` が再生中)。Xvfb 下の GUI テスト: ワンセグ ch27 ライブ再生、ABEMA NEWS 再生中、TVer 日テレ系はタイル表示まで確認 (この時間帯はライブ番組なし)、NHK ONE はログイン壁まで確認。DRM 軽量化テストは TVer の VOD エピソードが 150 秒以内に再生開始せず失敗したが、無変更の 92334c2 でも同じ失敗を再現したため項目3の回帰ではない (詳細は SPEC.md)。
+- GitHub リリースは作成していない。`make install` はしていない (統合時に行う)。deb はリビルドしていない。
+
 ## デバッグコマンドへの Wayland 関連情報の追加 (2026-12-19、項目1)
 
 - デバッグ機構に Wayland 関連の情報を追加した (2026-12-19 の指示の項目1)。`tvjp --diagnostics` にトップレベルの `wayland` セクションを追加 (feature、WAYLAND_DISPLAY、XDG_SESSION_TYPE、XDG_RUNTIME_DIR、ソケットが置かれる runtime_dir、embedded_server_would_run。既存フィールドは変更せず追加のみ。`--diagnostics` はサーバを起動しないためライブ状態は含まない)。

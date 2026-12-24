@@ -1298,6 +1298,185 @@ frame サイズ・フレームシリアル・最終ポインタ)、backends (cef
 config_path。ハーネスはこのファイルを `status` / `calibrate --verify`
 / `wayland` で読み、スクリーンショットなしで状態を確認する。
 
+## 共有ライブラリ libtvjp と Python API (項目3、2026-12-19 指示・2026-12-24 実装)
+
+### 構成
+
+- `src/lib.rs` — ライブラリクレートの起点。旧 `src/main.rs` の全内容
+  (モジュール宣言、CLI、GUI 起動、ヘッドレスモード) をそのまま移し、
+  `main()` を公開関数 `run()` にしたもの。モジュールはすべて
+  `pub mod` なので、Rust からもライブラリとして使える。
+- `src/main.rs` — 薄いラッパー。`fn main() { tvjp::run() }` のみ。
+- `src/ffi.rs` — 共有ライブラリの C ABI (`tvjp_*` 関数群)。
+  `src/lib.rs` から `pub mod ffi` として公開される。
+- `python/tvjp.py` — ctypes ラッパー (純 Python)。
+  `python/check_api.py` — 検証スクリプト (後述)。
+- `Cargo.toml` の `[lib]`: `crate-type = ["rlib", "cdylib"]`。
+  1 回のビルドで `libtvjp.rlib` (バイナリ用) と `libtvjp.so`
+  (Python 用) の両方ができる。`tv-player` (`player/`、
+  `libtv_player.so`、1seg 復号専用) とは別物で、共存する。
+
+### 提供形態の選択: (a) rlib + cdylib (採用) vs (b) バイナリの動的リンク
+
+(a) を採用した。バイナリは rlib を静的にリンクして自己完結を維持し、
+`.so` は Python 用にだけ提供する。理由:
+
+- CLI の配布・インストールの堅牢さ: (b) ではバイナリが
+  `libtvjp.so` を実行時に見つける必要があり、rpath や
+  `LD_LIBRARY_PATH`、deb の配置の設計が必要になる。見つからなければ
+  CLI そのものが起動しない。既存の利用者 (deb / `make install` /
+  リポジトリからの直接実行) の起動経路を一切変えない (a) の方が、
+  壊れる場所が少ない。
+- 既存の分離パターンとの整合性: `libtv_player.so` も、メインバイナリ
+  が dlopen で必要時にだけ読む「任意の部品」である。`libtvjp.so` も
+  同じ位置づけ (Python を使う人だけが必要) で、バイナリの起動には
+  不要。`ldd target/release/tvjp` に `libtvjp.so` も `libav*` も
+  出ないことを確認した。
+- 欠点: `.so` とバイナリに同じコードが二重に入る (libtvjp.so 約
+  14MB)。ディスク容量とのトレードオフだが、CLI の起動の確実さを
+  優先した。Python を使わない利用者には `.so` は不要で、
+  `make install` / deb には同梱される (削除しても CLI は動く)。
+
+インストール先は `libtv_player.so` と同じ `$(PREFIX)/lib/tvjp/`
+(`make install`、`deb` とも)。Python ラッパーはこのパスを
+  探す (後述の探索順)。バイナリは `.so` を探さない。
+
+### バインディング手法の選択: C ABI + ctypes (採用) vs PyO3 / maturin
+
+C ABI + ctypes を採用した。理由:
+
+- ビルド依存関係: PyO3 は Rust 側の依存追加 + maturin が要る。
+  C ABI なら Python 開発ヘッダも maturin も不要で、
+  `cargo build --workspace --release` だけで `.so` ができる。
+- Python バージョン間の互換性: C ABI は CPython のバージョンに
+  依存しない (この環境は Python 3.14)。PyO3 の abi3 でも近いことは
+  できるが、ctypes ならそれすら不要。
+- 項目4 (pip wheel) のしやすさ: wheel は `.so` + 純 Python の
+  ラッパーだけを運べばよく、インストール時に何もコンパイルしない。
+  PyO3 + maturin だと wheel のビルド設定が別途要る。
+- 欠点: 文字列の所有権を手で管理する (`tvjp_free_string` で解放)。
+  JSON 境界にしているため、呼び出し側は「JSON 文字列を受け取り、
+  パースして解放する」だけの単純な規約で済む。FFI 層のテスト
+  (`src/ffi.rs` の `#[cfg(test)]`) で JSON 性・NULL 安全性を
+  検査している。
+
+### C ABI (`src/ffi.rs`)
+
+命名は `tvjp_*`。文字列を返す関数はヒープ確保した UTF-8 JSON
+文字列を返し、呼び出し側が `tvjp_free_string` で解放する。
+失敗は `{"ok": false, "error": "..."}` の JSON (NULL を返すのは
+`tvjp_play_start` のみで、理由は `tvjp_last_error` で取る)。
+パニックは FFI 境界で捕捉し、エラー JSON / NULL に変える
+(ホストプロセスを巻き込まない)。
+
+- `tvjp_free_string(s)` — 返された文字列を解放する。NULL 可。
+- `tvjp_last_error()` — `tvjp_play_start` の失敗理由を JSON で返す。
+- `tvjp_version()` — バージョン・git コミット・feature
+  (`wayland` / `cef` / `servo`)。
+- `tvjp_channels(channels_path)` — チャンネル一覧。`channels_path`
+  は NULL で通常の探索。1seg (`id` / `name` / `freq_mhz` /
+  `genre`) と Web (`id` / `name` / `url` / `backend` / `genre`)、
+  件数、読んだパスを返す。
+- `tvjp_diagnostics(channels_path)` — `tvjp --diagnostics` と同じ
+  レポート。
+- `tvjp_wayland_status()` — `tvjp --wayland-status` と同じレポート。
+  GUI もサーバも起動しない。
+- `tvjp_chrome_available()` — selenium-chrome バックエンドが
+  今使えるか (bool)。
+- `tvjp_chromedriver()` — 使う chromedriver のパス (必要なら
+  ダウンロードする)。
+- `tvjp_refresh(channels_path)` — チャンネル更新 (GUI の
+  「チャンネル更新」ボタンと同じ)。ヘッドレス Chrome + ネットワーク
+  を使い、数十秒かかる。`{"ok": true, "summary": "..."}` を返す。
+- `tvjp_play_start(channel_id, channels_path)` — Web チャンネルの
+  ヘッドレス再生を開始し、不透明なセッションハンドルを返す。
+  ヘッドレス Chrome (セッションごとの使い捨てプロファイルのため
+  GUI のプロファイルや再生中の GUI 再生に触れない) で開き、
+  GUI と同じ `navigate_with_click` (自動再生 + プレイヤー駆動) で
+  再生する。1seg の id と selenium-chrome 以外の backend は
+  エラーになる (1seg 再生は GUI の受信 + 復号が必要なため)。
+- `tvjp_play_state(session)` — 再生状態 (`running` /
+  `current_url` / `last_error` / `drive_gen`)。
+- `tvjp_play_eval(session, script)` — ページで JS を実行して値を
+  返す。WebDriver の `execute` のため、値を返すにはスクリプトに
+  `return` が要る (例: `return document.title`)。
+  DRM テストと同じ `eval`。30 秒でタイムアウトする。
+- `tvjp_play_stop(session)` — Chrome + chromedriver を終了し、
+  使い捨てプロファイルを削除してハンドルを解放する。NULL 可。
+
+セッションは一度に 1 スレッドから使うこと。`tvjp_play_stop` 後の
+ハンドルの再利用は未定義動作 (free 後の使用と同じ)。
+
+### Python API (`python/tvjp.py`)
+
+`Tvjp` クラス (ctypes ラッパー)。`libtvjp.so` の探索順:
+
+1. 環境変数 `TVJP_LIB_PATH`、
+2. インストール先 (`~/.local/lib/tvjp/`、`/usr/local/lib/tvjp/`、
+   `/usr/lib/tvjp/`)、
+3. チェックアウトの `target/release/libtvjp.so`、
+4. `tvjp` バイナリの隣 / `../lib/tvjp/`、システムのライブラリパス。
+
+使い方:
+
+```python
+from tvjp import Tvjp
+
+tv = Tvjp()
+print(tv.version())          # {"version": "0.6.0", ...}
+ch = tv.channels()           # {"total_1seg": 9, "total_web": 141, ...}
+print(tv.diagnostics())      # --diagnostics と同じ内容
+print(tv.refresh())          # チャンネル更新 (遅い)
+with tv.play("abema-news") as s:
+    print(s.state())         # {"running": True, "current_url": ..., ...}
+    print(s.eval("return document.title"))
+```
+
+`Session` はコンテキストマネージャ (`with` を抜けると停止)。
+`TvjpError` はライブラリ側のエラーをそのまま伝える。
+
+検証スクリプト (`python/check_api.py`): バージョン、チャンネル一覧
+(1seg 9 件・Web 141 件・`nhkone` の存在)、診断情報、Wayland 状態、
+chromedriver、未知 id / 1seg id の拒否を確認する。`--play <id>` を
+付けるとヘッドレス再生まで確認する (URL への遷移と `<video>` の状態)。
+
+### 検証記録 (2026-12-24)
+
+- `cargo build --workspace --release` 成功 (既定・wayland あり)。
+  警告なし (ベースラインの既存 2 警告は、コードがライブラリの
+  `pub fn` になったため出なくなった)。
+  `cargo build --workspace --release --no-default-features` も成功。
+- `cargo test --workspace --release`: tvjp 72 passed (FFI 7 件を
+  含む。項目1時点は 65 件)、tv-player 2 passed、0 failed。
+- 1seg 回帰: 録画 ch27 TS (`gr-isdbt-ch27-1seg-20261214.ts`) の
+  ヘッドレス復号が 424 フレーム (packets=1108、audio 663、
+  NHK携帯G・東京)。
+- DRM 軽量化テスト: DRM 軽量化テスト: 失敗 — ただし項目3の回帰ではない。TVer の VOD エピソード (https://tver.jp/episodes/ep9niwjqiy) が 150 秒以内に再生開始しなかった (paused: true、currentTime が 0.13 で止まる)。EME (com.widevine.alpha) は解決した。 無変更の 92334c2 の別ワークツリーでも同じエピソード・同じ箇所で失敗したため (158.47 秒。項目3ビルドは 157.93 秒)、サイト側・時間帯の条件による既存の問題。 エピソードページには #episode-play の再生ボタンが動画を覆っており、click_video が intercept される。ABEMA / Twitch / NHK ONE までは到達しなかった (TVer が最初のチャンネル)。chrome.rs は今回変更していない。
+- Xvfb 下の GUI テスト (X11 経路。`TVJP_BIN` で項目3ビルドを指定する こと。既定ではインストール済みの tvjp が起動する): ワンセグ ch27 ライブ再生 (ロック、14.9fps、スクリーンショットで映像を確認)。TVer 日テレ系は Chrome が タイルに表示され https://tver.jp/live/ntv に遷移したが、この時間帯はライブ番組が 無く静止画の案内表示のみ (2 枚のスクリーンショットの差分 0px)。ABEMA NEWS は タイルで再生中 (6 秒間隔の 2 枚で 325,314px が変化、スクリーンショットで映像を確認)。 NHK ONE はログイン壁の表示まで確認 (アカウント登録のお願いダイアログ)。
+- Python API: `python3 python/check_api.py` が全チェック PASS
+  (バージョン、チャンネル一覧、診断情報、Wayland 状態、
+  chromedriver、未知 id / 1seg id の拒否)。
+  `--play abema-news` ではヘッドレス Chrome で ABEMA NEWS に遷移
+  し (`current_url` が `https://abema.tv/now-on-air/abema-news` に
+  なり、`drive_gen` が 1)、`<video>` が再生中であることを確認した
+  (`paused: false`、`readyState: 4`、`currentTime` が進む)。
+  セッション終了後に使い捨てプロファイルが残らないことも確認した。
+- CLI の動作は変更前と同一: `tvjp --diagnostics` の出力が
+  ベースラインと同一項目を含み、バイナリは `libtvjp.so` /
+  `libav*` をリンクしない。FFmpeg なしでも起動する性質は維持
+  (1seg は `libtv_player.so` 経由のまま)。
+
+### 項目4 (pip wheel) への備え
+
+- wheel は `libtvjp.so` (cdylib) + `python/tvjp.py` を運ぶだけ。
+  インストール時のコンパイルは不要。
+- `python/tvjp.py` の探索順にインストール先
+  (`<prefix>/lib/tvjp/libtvjp.so`) が入っているため、wheel 側は
+  `.so` を wheel 内に置き、`TVJP_LIB_PATH` か wheel 内パスで
+  見つけられるようにするだけでよい (詳細は項目4で決める)。
+- C ABI は安定しているため、wheel の Python 側は ctypes のまま
+  バージョンを問わない。
+
 ## ライセンス
 
 - Rust ソース (`src/*.rs`)、テスト用スクリプト

@@ -12,7 +12,7 @@
 //! Channel configuration (channels.toml).
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioMode;
 use std::fs;
@@ -40,7 +40,7 @@ pub fn prefer_new_path(new: PathBuf, old: PathBuf) -> PathBuf {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Channel {
     pub id: String,
     pub name: String,
@@ -60,7 +60,7 @@ impl Channel {
 
 /// Internet TV / live streaming channel (CEF web view, or real Chrome
 /// via Selenium — now the backend for all web channels).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WebChannel {
     pub id: String,
     pub name: String,
@@ -169,7 +169,7 @@ pub const GENRES: &[&str] = &[
     "年齢制限",
 ];
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
     #[serde(default = "default_ppm")]
     pub freq_correction_ppm: f64,

@@ -4,8 +4,11 @@
 # Dedicated to the public domain under CC0 1.0 Universal.
 #
 # Install tvjp: binary, 1seg player library (libtv_player.so),
+# shared library (libtvjp.so, C ABI + Python API),
 # .desktop launcher, icon, channels.toml (plus the CEF runtime when
-# FEATURES includes cef).
+# FEATURES includes cef). The binary links the tvjp library statically
+# (rlib) and does NOT need libtvjp.so at run time; the .so is installed
+# for the Python API (python/tvjp.py finds it in $(PREFIX)/lib/tvjp).
 #
 # The 1seg demux/decode code lives in the tv-player crate (player/,
 # cdylib). The binary loads libtv_player.so with dlopen only when 1seg
@@ -113,6 +116,12 @@ install: build check $(if $(findstring cef,$(FEATURES)),install-cef)
 		echo "error: libtv_player.so not built (cargo build --workspace --release should build it)"; \
 		exit 1; \
 	fi
+	@if [ -f target/release/libtvjp.so ]; then \
+		install -Dm755 target/release/libtvjp.so $(LIBDIR)/libtvjp.so; \
+	else \
+		echo "error: libtvjp.so not built (cargo build --workspace --release should build it)"; \
+		exit 1; \
+	fi
 	# NOTE: chromedriver is NOT installed here (2026-12-19 decision).
 	# The app downloads the matching driver on first use.
 	install -Dm644 $(BIN).desktop $(APPDIR)/$(BIN).desktop
@@ -164,6 +173,7 @@ uninstall:
 	rm -f $(BINDIR)/$(BIN)
 	rm -f $(BINDIR)/tv-viewer
 	rm -f $(LIBDIR)/libtv_player.so
+	rm -f $(LIBDIR)/libtvjp.so
 	# (removes a driver bundled by an older install; new installs do not ship one)
 	rm -f $(LIBDIR)/chromedriver
 	-rmdir $(LIBDIR) 2>/dev/null || true

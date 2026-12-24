@@ -21,6 +21,16 @@ version = "0.6.0"
 edition = "2021"
 license = "GPL-3.0-or-later AND CC0-1.0"
 
+[lib]
+name = "tvjp"
+path = "src/lib.rs"
+# (a) rlib + cdylib: the binary links the rlib statically and
+# stays self-contained (no runtime .so lookup for CLI users),
+# while the cdylib (libtvjp.so) is the Python API surface.
+# See SPEC.md (item 3) for why this form was chosen over a
+# dynamically linked binary.
+crate-type = ["rlib", "cdylib"]
+
 [features]
 # CEF and Servo are opt-in: they pull in large third-party runtimes
 # (CEF 1.6 GB, servoshell) that block .deb packaging, so the default
