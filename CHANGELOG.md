@@ -1,5 +1,14 @@
 # CHANGELOG — TVJP 開発の経緯
 
+## DRM 軽量化テストの TVer 失敗の修正 (2026-12-24)
+
+- 2026-12-19 の指示の項目2 (次バッチの2) を 2026-12-24 に実装した。DRM 軽量化テストで TVer の VOD エピソード (https://tver.jp/episodes/ep9niwjqiy) が 150 秒以内に再生開始しなかった失敗を修正した。項目3の回帰ではない (無変更の 92334c2 でも再現済み)。
+- 原因: Windows UA ではエピソードページにメインの video.js プレイヤーと、動画全体を覆う大きな再生ボタン `#episode-play` が出る。`video.play()` を先に呼ぶと promise は解決するが動画は直後に再停止し、しかも `#episode-play` が消えるため以後再生できなくなる。`click_video` は `#episode-play` に intercept される。`#episode-play` の実クリックが再生の鍵で、その後で開く年齢アンケート (生年月日・性別・郵便番号) に回答すると再生が始まる。
+- 修正は `src/chrome.rs` のみ。テスト側 (`poll_main_video`): TVer では `#episode-play` の出現を最大30秒待って実クリックし (新規 `ClickSelector` 経路)、年齢アンケートを回答し (ABEMA と同じ方式のダミー成人プロフィール)、ミュート `play()` を上限なしでポーリングする。実使用側 (`drive_player`): 再生ラウンド後の遅延モーダル処理で TVer のアンケートに回答する (ABEMA と同じ形)。他のサービス (ABEMA、NHK ONE、Twitch、YouTube Live など) には触れない汎用的な方法で、TVer 以外では各ステップは no-op になる。
+- 検証: DRM 軽量化テスト (代表5ch) が Wayland 側 (ネストした weston、Embedded Wayland Server 経路) で PASS (132.65 秒)。TVer / ABEMA NEWS / Twitch が `playing: true`、NHK ONE G/E は EME 解決。X11 フォールバック (一時的な Xvfb) でも PASS (120.06 秒)。`drive_player` の実使用経路も一時的な統合テストで確認 (ep9niwjqiy と第2エピソード epwohh81rt の両方で再生開始、アンケートモーダルは閉じる、全画面化も確認。コミットには含めない)。GUI (ネストした weston、修正ビルド) では TVer ライブと ABEMA NEWS が再生中 (`playing: true`、`soundOn=true`、`fullscreen=true`)。単体テストは 72 passed (tvjp) + 2 passed (tv-player)、0 failed。
+- 残っている点: `drive_player` 経由で再生した場合、`__tvAutoplay.soundOn` が `false` のままになる場合がある (動画自体は `muted: false`。既存の報告上の癖で、今回の範囲外のため修正していない)。TVer の年齢アンケートは初回プロファイルでのみ出るため、回答済みプロファイルでは表示されない。
+- GitHub リリースは作成していない。deb はリビルドしていない。
+
 ## pip wheel (項目4、2026-12-24)
 
 - 2026-12-19 の指示の項目4を 2026-12-24 に実装した。pip wheel を作り、pip 経由でインストールできるようにした。
