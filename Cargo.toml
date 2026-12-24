@@ -9,7 +9,7 @@
 # feature is opt-in (see [features]); the default build does not
 # compile CEF, so .deb packaging does not need the 1.6 GB runtime.
 # The 1seg demux/decode code lives in the tv-player crate (player/,
-# cdylib -> libtv_player.so), loaded with dlopen only when 1seg
+# cdylib -> libtvjp_oneseg.so), loaded with dlopen only when 1seg
 # playback is needed. This binary does not link FFmpeg, so it still
 # starts on a system without FFmpeg (see README.md).
 [workspace]

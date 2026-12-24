@@ -4,7 +4,7 @@
 # Dedicated to the public domain under CC0 1.0 Universal.
 #
 # tv-player: 1seg / TS demux + decode as a dynamically loaded library
-# (cdylib). The main tvjp binary does NOT link FFmpeg; it loads
+# (cdylib, built as libtvjp_oneseg.so). The main tvjp binary does NOT link FFmpeg; it loads
 # this library with dlopen only when 1seg playback is needed, so
 # tvjp still starts on a system without FFmpeg (Web channels keep
 # working, 1seg is reported unavailable). See README.md.
@@ -15,6 +15,7 @@ edition = "2021"
 license = "CC0-1.0"
 
 [lib]
+name = "tvjp_oneseg"
 crate-type = ["cdylib"]
 
 [dependencies]

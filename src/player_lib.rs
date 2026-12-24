@@ -4,7 +4,7 @@
 // Dedicated to the public domain under CC0 1.0 Universal.
 // See CC0-1.0.txt for the full legal text.
 //
-//! Dynamically loaded player library (`libtv_player.so`).
+//! Dynamically loaded player library (`libtvjp_oneseg.so`).
 //!
 //! The main binary does NOT link FFmpeg. The 1seg demux/decode code lives
 //! in the `tv-player` crate (cdylib) and is loaded here with dlopen when
@@ -15,13 +15,13 @@
 //! Search order for the library:
 //!   1. `TVJP_PLAYER_LIB` if set (explicit path; no fallback; the
 //!      old `TV_VIEWER_PLAYER_LIB` is still read as a fallback).
-//!   2. Next to the executable (`<exe-dir>/libtv_player.so`).
-//!   3. `<exe-dir>/../lib/tvjp/libtv_player.so` (the `make install`
+//!   2. Next to the executable (`<exe-dir>/libtvjp_oneseg.so`).
+//!   3. `<exe-dir>/../lib/tvjp/libtvjp_oneseg.so` (the `make install`
 //!      location for PREFIX installs, e.g. `~/.local`), then the
-//!      old `<exe-dir>/../lib/tv-viewer/libtv_player.so`.
-//!   4. `/usr/lib/tvjp/libtv_player.so`, then `/usr/lib/tv-viewer/libtv_player.so`.
-//!   5. `/usr/local/lib/tvjp/libtv_player.so`, then
-//!      `/usr/local/lib/tv-viewer/libtv_player.so`.
+//!      old `<exe-dir>/../lib/tv-viewer/libtvjp_oneseg.so`.
+//!   4. `/usr/lib/tvjp/libtvjp_oneseg.so`, then `/usr/lib/tv-viewer/libtvjp_oneseg.so`.
+//!   5. `/usr/local/lib/tvjp/libtvjp_oneseg.so`, then
+//!      `/usr/local/lib/tv-viewer/libtvjp_oneseg.so`.
 //!
 //! The C ABI is versioned (`tv_player_abi_version`); a library whose
 //! version differs is refused. `TvPlayerCallbacks` and `TvPlayerStats`
@@ -36,7 +36,7 @@ use std::sync::{Arc, OnceLock};
 /// ABI version this binary speaks. Must match `TV_PLAYER_ABI_VERSION`
 /// in the player crate.
 pub const ABI_VERSION: u32 = 1;
-pub const LIB_FILE_NAME: &str = "libtv_player.so";
+pub const LIB_FILE_NAME: &str = "libtvjp_oneseg.so";
 
 /// Stats of a running decode. MUST match `TvPlayerStats` in
 /// `player/src/lib.rs`.
@@ -360,14 +360,14 @@ mod tests {
             c[2],
             exe.join("..").join("lib").join("tv-viewer").join(LIB_FILE_NAME)
         );
-        assert!(c.iter().any(|p| p == Path::new("/usr/lib/tvjp/libtv_player.so")));
-        assert!(c.iter().any(|p| p == Path::new("/usr/lib/tv-viewer/libtv_player.so")));
+        assert!(c.iter().any(|p| p == Path::new("/usr/lib/tvjp/libtvjp_oneseg.so")));
+        assert!(c.iter().any(|p| p == Path::new("/usr/lib/tv-viewer/libtvjp_oneseg.so")));
         assert!(c
             .iter()
-            .any(|p| p == Path::new("/usr/local/lib/tvjp/libtv_player.so")));
+            .any(|p| p == Path::new("/usr/local/lib/tvjp/libtvjp_oneseg.so")));
         assert!(c
             .iter()
-            .any(|p| p == Path::new("/usr/local/lib/tv-viewer/libtv_player.so")));
+            .any(|p| p == Path::new("/usr/local/lib/tv-viewer/libtvjp_oneseg.so")));
         assert!(find_candidates(None)
             .iter()
             .all(|p| p.starts_with("/usr")));
@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn missing_explicit_override_fails() {
-        let err = try_load(Path::new("/nonexistent/libtv_player.so")).unwrap_err();
+        let err = try_load(Path::new("/nonexistent/libtvjp_oneseg.so")).unwrap_err();
         assert!(err.contains("dlopen"), "{err}");
     }
 }

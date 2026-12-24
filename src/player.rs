@@ -8,11 +8,11 @@
 // (eframe, cpal, serde, toml, anyhow, log, env_logger, libloading);
 // those libraries remain under their own licenses.
 // The demux/decode code itself lives in the tv-player crate
-// (libtv_player.so), which links ffmpeg-next and arib.
+// (libtvjp_oneseg.so), which links ffmpeg-next and arib.
 // See NOTICE.md.
 
 //! Playback: 1seg / TS demux + decode via the dynamically loaded
-//! `libtv_player.so` (see `player_lib`), plus PTS-based video
+//! `libtvjp_oneseg.so` (see `player_lib`), plus PTS-based video
 //! scheduling (`VideoScheduler`, pure Rust, lives here).
 //!
 //! The player only consumes MPEG-TS (from a file, a FIFO fed by a receiver,
@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 /// Hardware decoding choice. Default is software; VA-API is opt-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HwAccel {
-    /// Discriminants are the ABI values passed to libtv_player.so.
+    /// Discriminants are the ABI values passed to libtvjp_oneseg.so.
     #[default]
     None = 0,
     Vaapi = 1,
@@ -110,7 +110,7 @@ pub enum PlayerEvent {
 }
 
 /// A 1seg player: a thin wrapper over the dynamically loaded
-/// `libtv_player.so` (see `player_lib`).
+/// `libtvjp_oneseg.so` (see `player_lib`).
 ///
 /// When the library cannot be loaded (no FFmpeg on the system),
 /// `start` still returns a player, but it immediately reports

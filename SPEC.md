@@ -15,7 +15,7 @@ Servo はフォールバックとしてコードは残してあるが、既定�
 
 ## 動作環境
 
-- Ubuntu 26.04 (検証環境): ワンセグ視聴には RTL-SDR ドングル、FFmpeg、gr-isdbt-jp 1.1 以降が必要。FFmpeg / rx1seg がなくても tvjp 自体は起動し、Web チャンネルは視聴できる (ワンセグのみ利用不可。詳細は下記「ワンセグ再生部 (libtv_player.so)」参照)
+- Ubuntu 26.04 (検証環境): ワンセグ視聴には RTL-SDR ドングル、FFmpeg、gr-isdbt-jp 1.1 以降が必要。FFmpeg / rx1seg がなくても tvjp 自体は起動し、Web チャンネルは視聴できる (ワンセグのみ利用不可。詳細は下記「ワンセグ再生部 (libtvjp_oneseg.so)」参照)
 - Web チャンネルにはブラウザ (Google Chrome または chromium-browser)
   と chromedriver が必要 (selenium-chrome バックエンド。Google Chrome
   の Widevine CDM を使う。TVer / ABEMA / NHK ONE の DRM 保護ストリーム
@@ -64,19 +64,20 @@ cd ~/tvjp
 cargo build --workspace --release
 ```
 
-> `--workspace` が必須。ルートはパッケージ兼ワークスペースルートのため、素の `cargo build` では tvjp だけがビルドされ、`libtv_player.so` (player クレート) がビルドされない。
+> `--workspace` が必須。ルートはパッケージ兼ワークスペースルートのため、素の `cargo build` では tvjp だけがビルドされ、`libtvjp_oneseg.so` (player クレート) がビルドされない。
 >
 > CEF / Servo は既定ではコンパイルされない (Cargo の `cef` / `servo`
 > feature で opt-in)。有効化するには `cargo build --workspace --release
 > --features cef,servo` とする。`make install FEATURES=cef` でもよい
 > (FEATURES に cef を含む場合のみ CEF ランタイムもインストールされる)。
 
-### ワンセグ再生部 (libtv_player.so) — FFmpeg がなくても起動する
+### ワンセグ再生部 (libtvjp_oneseg.so) — FFmpeg がなくても起動する
 
-ワンセグの TS 分離・H.264/AAC 復号・リサンプル・スケール (FFmpeg) は、別クレート `player/` (tv-player 0.1.0) を cdylib (`libtv_player.so`) としてビルドし、メインバイナリは FFmpeg を直接リンクしない。ワンセグ視聴開始時に `libloading` (dlopen) で読み込む。読み込みに失敗しても tvjp 自体は起動し、Web チャンネルは視聴できる。ワンセグは利用不可となり、その旨を地デジ欄とステータス行に表示する。
+ワンセグの TS 分離・H.264/AAC 復号・リサンプル・スケール (FFmpeg) は、別クレート `player/` (tv-player 0.1.0) を cdylib (`libtvjp_oneseg.so`) としてビルドし、メインバイナリは FFmpeg を直接リンクしない。ワンセグ視聴開始時に `libloading` (dlopen) で読み込む。読み込みに失敗しても tvjp 自体は起動し、Web チャンネルは視聴できる。ワンセグは利用不可となり、その旨を地デジ欄とステータス行に表示する。
 
-- 検索順: `TVJP_PLAYER_LIB` (旧 `TV_VIEWER_PLAYER_LIB` も読む。指定時はフォールバックなし) → 実行ファイルの隣 (`<exe-dir>/libtv_player.so`) → `<exe-dir>/../lib/tvjp/libtv_player.so` → `/usr/lib/tvjp/libtv_player.so` → `/usr/local/lib/tvjp/libtv_player.so` (各段で旧 `lib/tv-viewer/` の場所もフォールバックとして探す)。ABI バージョンを確認し、合わなければ読み込まない (FFmpeg のバージョン違いは読み込み失敗にとどまり、起動には影響しない)。
-- `make install` はバイナリと一緒に `$(PREFIX)/lib/tvjp/libtv_player.so` にインストールする (既定 `~/.local/lib/tvjp/`)。
+- 検索順: `TVJP_PLAYER_LIB` (旧 `TV_VIEWER_PLAYER_LIB` も読む。指定時はフォールバックなし) → 実行ファイルの隣 (`<exe-dir>/libtvjp_oneseg.so`) → `<exe-dir>/../lib/tvjp/libtvjp_oneseg.so` → `/usr/lib/tvjp/libtvjp_oneseg.so` → `/usr/local/lib/tvjp/libtvjp_oneseg.so` (各段で旧 `lib/tv-viewer/` の場所もフォールバックとして探す)。ABI バージョンを確認し、合わなければ読み込まない (FFmpeg のバージョン違いは読み込み失敗にとどまり、起動には影響しない)。
+- `make install` はバイナリと一緒に `$(PREFIX)/lib/tvjp/libtvjp_oneseg.so` にインストールする (既定 `~/.local/lib/tvjp/`)。
+- 2026-12-24 のリネーム (項目4): 旧名 `libtv_player.so` から `libtvjp_oneseg.so` に改名した。変わったのはファイル名だけで、クレート名 `tv-player`、C ABI シンボル (`tv_player_*`、ABI バージョン 1)、環境変数 `TVJP_PLAYER_LIB` は変更なし。`make install` は `$(LIBDIR)` に残る旧名ファイルを除去する。deb のアップグレードでは新バージョンに含まれない旧名ファイルは dpkg が除去する。
 - VA-API (`--hwaccel vaapi`) も FFmpeg 経由のため、FFmpeg がない場合は VA-API も利用できない。
 - ライセンス境界は維持する: FFmpeg は LGPL、tvjp の Rust コードは CC0、rx1seg は GPL の別プロセス。
 
@@ -157,7 +158,7 @@ deb 化では個別のパッケージ化は不要。PPA をやることになっ
   非ゼロとなって誤って通過してしまう)。
 - `tvjp` の内容:
   - `/usr/bin/tvjp` (バイナリ)、`/usr/bin/tv-viewer` (tvjp へのシンボリックリンク)
-  - `/usr/lib/tvjp/libtv_player.so`
+  - `/usr/lib/tvjp/libtvjp_oneseg.so`
   - `/usr/share/applications/tvjp.desktop`、`/usr/share/icons/hicolor/scalable/apps/tvjp.svg`
   - `/usr/share/tvjp/channels.toml` (既定の channels.toml。conffile にはしない)
   - `/usr/share/doc/tvjp/` に README.md、CHANGELOG.md、CC0-1.0.txt、copyright
@@ -166,7 +167,7 @@ deb 化では個別のパッケージ化は不要。PPA をやることになっ
     libswresample6、libavutil60) と gr-isdbt-jp は Suggests
     (Recommends ではない)。postinst は update-desktop-database と
     gtk-update-icon-cache (利用可能な場合)。ldconfig は不要
-    (libtv_player.so は dlopen で読み込むため、リンクはしない)。
+    (libtvjp_oneseg.so は dlopen で読み込むため、リンクはしない)。
 - `tvjp-debug` の内容 (Architecture: all、スクリプトだけのため):
   - `/usr/bin/tvjp-gui-debug` (scripts/gui-debug.sh のコピー)
   - `/usr/share/doc/tvjp-debug/README` (簡単な使い方)
@@ -1017,8 +1018,8 @@ DRM やコーデックの問題を解決するものではなく、モバイル�
   TS を FIFO 経由で渡す。TMCC ロックは子プロセスの stdout の
   `RX1SEG LOCKED` / `RX1SEG UNLOCKED` 行で検出する。
   `FileReceiver` はファイル再生用。
-- `player/` (tv-player 0.1.0、cdylib `libtv_player.so`) — FFmpeg (ffmpeg-next) で TS を分離・復号。映像 H.264 → RGB24、音声 AAC → f32 ステレオ 48kHz。arib クレートで SDT からサービス名を取得し、TS バイトを tee して arib パーサにも流す。C ABI (`tv_player_start` / `tv_player_stop` / `tv_player_stats` / `tv_save_png`、ABI バージョン 1) でメインバイナリとやり取りする。
-- `src/player_lib.rs` — `libloading` (dlopen) で `libtv_player.so` を読み込む。読み込みに失敗した場合はワンセグを無効化し、その旨を表示する。
+- `player/` (tv-player 0.1.0、cdylib `libtvjp_oneseg.so`) — FFmpeg (ffmpeg-next) で TS を分離・復号。映像 H.264 → RGB24、音声 AAC → f32 ステレオ 48kHz。arib クレートで SDT からサービス名を取得し、TS バイトを tee して arib パーサにも流す。C ABI (`tv_player_start` / `tv_player_stop` / `tv_player_stats` / `tv_save_png`、ABI バージョン 1) でメインバイナリとやり取りする。
+- `src/player_lib.rs` — `libloading` (dlopen) で `libtvjp_oneseg.so` を読み込む。読み込みに失敗した場合はワンセグを無効化し、その旨を表示する。
 - `src/player.rs` — 再生の型 (`StreamInfo` / `VideoFrame` / `AudioChunk` / `PlayerEvent` / `VideoScheduler`) と、`.so` への薄いラッパー (`Player`)。FFmpeg を直接リンクしない。
 - `src/app.rs` — eframe UI: チャンネル一覧、映像、番組情報、ロック状態、再生/停止、音声モード、Web チャンネル。
 - `src/web.rs` — CEF (Chromium Embedded Framework) の Web ブラウザ。
@@ -1192,7 +1193,7 @@ Xvfb 下で「クリックが約 22px 下にずれる」とされていた件の
     "chrome": "/opt/google/chrome/chrome",
     "chrome_kind": "chrome", "chrome_version": "159.0.8154.107",
     "chromedriver": "/home/<user>/.local/bin/chromedriver",
-    "player_lib": "/home/<user>/.local/lib/tvjp/libtv_player.so",
+    "player_lib": "/home/<user>/.local/lib/tvjp/libtvjp_oneseg.so",
     "player_lib_error": null,
     "chrome_profile": "/home/<user>/.cache/tv-viewer/chrome",
     "rx1seg": "/usr/bin/rx1seg",
@@ -1314,7 +1315,7 @@ config_path。ハーネスはこのファイルを `status` / `calibrate --verif
 - `Cargo.toml` の `[lib]`: `crate-type = ["rlib", "cdylib"]`。
   1 回のビルドで `libtvjp.rlib` (バイナリ用) と `libtvjp.so`
   (Python 用) の両方ができる。`tv-player` (`player/`、
-  `libtv_player.so`、1seg 復号専用) とは別物で、共存する。
+  `libtvjp_oneseg.so`、1seg 復号専用) とは別物で、共存する。
 
 ### 提供形態の選択: (a) rlib + cdylib (採用) vs (b) バイナリの動的リンク
 
@@ -1327,7 +1328,7 @@ config_path。ハーネスはこのファイルを `status` / `calibrate --verif
   CLI そのものが起動しない。既存の利用者 (deb / `make install` /
   リポジトリからの直接実行) の起動経路を一切変えない (a) の方が、
   壊れる場所が少ない。
-- 既存の分離パターンとの整合性: `libtv_player.so` も、メインバイナリ
+- 既存の分離パターンとの整合性: `libtvjp_oneseg.so` も、メインバイナリ
   が dlopen で必要時にだけ読む「任意の部品」である。`libtvjp.so` も
   同じ位置づけ (Python を使う人だけが必要) で、バイナリの起動には
   不要。`ldd target/release/tvjp` に `libtvjp.so` も `libav*` も
@@ -1337,7 +1338,7 @@ config_path。ハーネスはこのファイルを `status` / `calibrate --verif
   優先した。Python を使わない利用者には `.so` は不要で、
   `make install` / deb には同梱される (削除しても CLI は動く)。
 
-インストール先は `libtv_player.so` と同じ `$(PREFIX)/lib/tvjp/`
+インストール先は `libtvjp_oneseg.so` と同じ `$(PREFIX)/lib/tvjp/`
 (`make install`、`deb` とも)。Python ラッパーはこのパスを
   探す (後述の探索順)。バイナリは `.so` を探さない。
 
@@ -1464,7 +1465,7 @@ chromedriver、未知 id / 1seg id の拒否を確認する。`--play <id>` を
 - CLI の動作は変更前と同一: `tvjp --diagnostics` の出力が
   ベースラインと同一項目を含み、バイナリは `libtvjp.so` /
   `libav*` をリンクしない。FFmpeg なしでも起動する性質は維持
-  (1seg は `libtv_player.so` 経由のまま)。
+  (1seg は `libtvjp_oneseg.so` 経由のまま)。
 
 ### pip wheel (項目4、2026-12-24)
 
