@@ -190,13 +190,18 @@ ABEMA の編成は頻繁に変わるため、チャンネルが増減したと�
 (`python/src/tvjp/__init__.py`)。使い方は `SPEC.md` の「共有ライブラリ
 libtvjp と Python API」を参照してください。
 
-pip でもインストールできます (開発版の wheel をリポジトリから
-ビルドします。インストール時のコンパイルは不要です)。
+PyPI から pip でインストールできます。
 
 ```sh
-cd python
-python3 -m pip wheel --no-deps --no-build-isolation -w dist .
-pip install dist/tvjp-0.7.0.dev0-py3-none-linux_x86_64.whl
+pip install tvjp
+```
+
+manylinux wheel (Python 3.9+、Linux x86_64、glibc 2.28+) で、
+事前にビルドされた `libtvjp.so` を同梱しているためインストール時の
+コンパイルは不要です。Python API (`import tvjp`) と `tvjp` コマンド
+が使えるようになります。
+
+```sh
 python -m tvjp          # バージョン・チャンネル一覧・診断情報の確認
 python -m tvjp --play abema-news   # ヘッドレス再生の確認
 ```
@@ -206,7 +211,8 @@ python -m tvjp --play abema-news   # ヘッドレス再生の確認
 wheel と deb は共存できます (deb は `/usr/bin/tvjp`、pip は
 `~/.local/bin/tvjp` に入ります)。`pip install --user` と
 `make install` は両方 `~/.local/bin/tvjp` を使うため、後から
-入れた方がそのパスを勝ちます。
+入れた方がそのパスを勝ちます。ソースから wheel をビルドする手順は
+`SPEC.md` の「pip wheel (項目4)」を参照してください。
 
 ## トラブルシューティング
 

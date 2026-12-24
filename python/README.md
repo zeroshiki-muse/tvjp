@@ -1,12 +1,20 @@
 # tvjp — Python API (pip wheel)
 
 `tvjp` の Python API。共有ライブラリ `libtvjp.so` を ctypes で呼ぶ
-純 Python のラッパーです。wheel には事前にビルドされた
-`libtvjp.so` が入っており、インストール時のコンパイルは不要です。
+純 Python のラッパーです。
 
 ```sh
-pip install tvjp-0.7.0.dev0-py3-none-linux_x86_64.whl
+pip install tvjp
 ```
+
+PyPI に公開されている 0.7.0 の manylinux wheel がインストール
+されます。wheel には事前にビルドされた `libtvjp.so` が入っており、
+インストール時のコンパイルは不要です。
+
+要件: Python >=3.9、Linux x86_64、glibc 2.28+。Web 再生には
+Google Chrome が必要で、chromedriver は初回利用時に自動で
+ダウンロードされます。1seg 視聴には FFmpeg と rx1seg
+(gr-isdbt-jp) が別途必要です。いずれも wheel には含まれません。
 
 ```python
 from tvjp import Tvjp
@@ -26,7 +34,6 @@ with tv.play("abema-news") as s:
 `make install` はどちらも `~/.local/bin/tvjp` を使うため、venv
 に入れることを推奨します。deb (`/usr/bin/tvjp`) とは共存できます。
 
-バージョンについて: wheel は開発版 (`0.7.0.dev0`) です。ライブラリ
-自体が報告するバージョン (`Tvjp().version()`) は Rust クレートの
-バージョン (0.7.0) で、wheel のバージョンとは別物です。詳しくは
-リポジトリの `SPEC.md` (「pip wheel (項目4)」) を参照してください。
+詳しくは GitHub リポジトリ https://github.com/zeroshiki-muse/tvjp
+の `SPEC.md` (「共有ライブラリ libtvjp と Python API」) を参照
+してください。
