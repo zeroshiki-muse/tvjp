@@ -21,6 +21,66 @@ TBS FREE、ニコニコ生放送、Twitch などの Web チャンネルも同じ
 
 ## インストール
 
+### deb パッケージで入れる（GUIアプリ本体・推奨）
+
+GitHub のリリースページ (https://github.com/zeroshiki-muse/tvjp/releases)
+から `tvjp_0.7.0-1_amd64.deb` をダウンロードして:
+
+```sh
+sudo dpkg -i tvjp_0.7.0-1_amd64.deb
+```
+
+deb は次を入れます: バイナリ (`/usr/bin/tvjp`、旧名 `tv-viewer` は
+シンボリックリンク)、ワンセグ再生部 (`/usr/lib/tvjp/libtvjp_oneseg.so`)、
+ランチャー、アイコン、設定の既定 (`/usr/share/tvjp/channels.toml`)。
+初回起動時に設定の既定が `~/tvjp/channels.toml` にコピーされ、以後は
+そちらを使います (アップグレードで上書きされません)。
+
+ワンセグ視聴には、別途 FFmpeg のライブラリと gr-isdbt-jp が必要です
+(deb の Suggests)。FFmpeg のライブラリは apt で入れられます:
+
+```sh
+sudo apt install libavformat62 libavcodec62 libavdevice62 libswscale9 libswresample6 libavutil60
+```
+
+gr-isdbt-jp は apt リポジトリにないため、GitHub のリリースページから
+deb を入れてください。chromedriver は deb に同梱されていません。
+インストール済みの Chrome に合うものを自動でダウンロードします。
+詳しい設計は [SPEC.md](SPEC.md) を参照してください。
+
+インストール後はアプリメニューから「TVJP - Television Viewer for Japanese
+Programs」を選んで起動できます。
+
+### pip で入れる（Python API）
+
+PyPI から pip でインストールできます。
+
+```sh
+pip install tvjp
+```
+
+manylinux wheel (Python 3.9+、Linux x86_64、glibc 2.28+) で、
+事前にビルドされた `libtvjp.so` を同梱しているためインストール時の
+コンパイルは不要です。Python API (`import tvjp`) と `tvjp` コマンド
+が使えるようになります。
+
+```sh
+python -m tvjp          # バージョン・チャンネル一覧・診断情報の確認
+python -m tvjp --play abema-news   # ヘッドレス再生の確認
+```
+
+`tvjp` コマンドも使えます。Rust バイナリがインストール済みなら
+そちらを実行し、なければ Python の簡易チェックを行います。
+wheel と deb は共存できます (deb は `/usr/bin/tvjp`、pip は
+`~/.local/bin/tvjp` に入ります)。`pip install --user` と
+`make install` は両方 `~/.local/bin/tvjp` を使うため、後から
+入れた方がそのパスを勝ちます。ソースから wheel をビルドする手順は
+`SPEC.md` の「pip wheel (項目4)」を参照してください。
+
+### ソースからビルド＆インストール（`make install`）
+
+ソースからビルドしてインストールする場合は:
+
 ```sh
 cd ~/tvjp
 make install   # ~/.local/bin に入ります (sudo 不要)
@@ -51,30 +111,6 @@ Programs」を選んで起動できます。`~/.local/bin` が PATH に入って
 sudo make install PREFIX=/usr/local
 ```
 
-deb パッケージで入れる場合:
-
-```sh
-sudo dpkg -i tvjp_0.7.0-1_amd64.deb
-```
-
-deb は次を入れます: バイナリ (`/usr/bin/tvjp`、旧名 `tv-viewer` は
-シンボリックリンク)、ワンセグ再生部 (`/usr/lib/tvjp/libtvjp_oneseg.so`)、
-ランチャー、アイコン、設定の既定 (`/usr/share/tvjp/channels.toml`)。
-初回起動時に設定の既定が `~/tvjp/channels.toml` にコピーされ、以後は
-そちらを使います (アップグレードで上書きされません)。
-
-ワンセグ視聴には、別途 FFmpeg のライブラリと gr-isdbt-jp が必要です
-(deb の Suggests)。FFmpeg のライブラリは apt で入れられます:
-
-```sh
-sudo apt install libavformat62 libavcodec62 libavdevice62 libswscale9 libswresample6 libavutil60
-```
-
-gr-isdbt-jp は apt リポジトリにないため、GitHub のリリースページから
-deb を入れてください。chromedriver は deb に同梱されていません。
-インストール済みの Chrome に合うものを自動でダウンロードします。
-詳しい設計は [SPEC.md](SPEC.md) を参照してください。
-
 アンインストール:
 
 ```sh
@@ -94,7 +130,7 @@ tvjp
 tvjp --file <録画TSファイル>
 ```
 
-デスクトップで使う場合: `make install` 後はアプリメニューから起動できます。
+デスクトップで使う場合: インストール後はアプリメニューから起動できます。
 初回起動・チャンネル切替から映像が出るまで 10〜25 秒ほどかかります
 (受信の立ち上がりと放送信号の同期のため)。音声は既定の音声出力
 (48kHz ステレオ) から出ます。
@@ -188,31 +224,8 @@ ABEMA の編成は頻繁に変わるため、チャンネルが増減したと�
 次の・前のチャンネルへの移動もできます。共有ライブラリ
 `libtvjp.so` を ctypes で呼ぶ純 Python のラッパーです
 (`python/src/tvjp/__init__.py`)。使い方は `SPEC.md` の「共有ライブラリ
-libtvjp と Python API」を参照してください。
-
-PyPI から pip でインストールできます。
-
-```sh
-pip install tvjp
-```
-
-manylinux wheel (Python 3.9+、Linux x86_64、glibc 2.28+) で、
-事前にビルドされた `libtvjp.so` を同梱しているためインストール時の
-コンパイルは不要です。Python API (`import tvjp`) と `tvjp` コマンド
-が使えるようになります。
-
-```sh
-python -m tvjp          # バージョン・チャンネル一覧・診断情報の確認
-python -m tvjp --play abema-news   # ヘッドレス再生の確認
-```
-
-`tvjp` コマンドも使えます。Rust バイナリがインストール済みなら
-そちらを実行し、なければ Python の簡易チェックを行います。
-wheel と deb は共存できます (deb は `/usr/bin/tvjp`、pip は
-`~/.local/bin/tvjp` に入ります)。`pip install --user` と
-`make install` は両方 `~/.local/bin/tvjp` を使うため、後から
-入れた方がそのパスを勝ちます。ソースから wheel をビルドする手順は
-`SPEC.md` の「pip wheel (項目4)」を参照してください。
+libtvjp と Python API」を参照してください。インストールは「インストール」
+節の「pip で入れる（Python API）」を参照してください。
 
 ## トラブルシューティング
 
