@@ -32,6 +32,13 @@ SO_DST = HERE / "src" / "tvjp" / "libtvjp.so"
 def _ensure_so():
     """Copy the cargo-built libtvjp.so into the package dir."""
     if not SO_SRC.is_file():
+        # cibuildwheel mounts only the python/ project dir inside
+        # its build container, so the cargo-built .so is not
+        # reachable there; the workflow pre-copies it into the
+        # package dir on the host instead. Tolerate that when the
+        # packaged copy already exists.
+        if SO_DST.is_file():
+            return
         raise RuntimeError(
             "libtvjp.so not built: run `cargo build --workspace --release` first"
         )
