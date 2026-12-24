@@ -42,7 +42,7 @@ def main():
 
     v = tv.version()
     check("version ok", v.get("ok") is True, json.dumps(v, ensure_ascii=False))
-    check("version is 0.7.1", v.get("version") == "0.7.1", v.get("version", ""))
+    check("version is 0.7.2", v.get("version") == "0.7.2", v.get("version", ""))
 
     ch = tv.channels()
     check("channels ok", ch.get("ok") is True)

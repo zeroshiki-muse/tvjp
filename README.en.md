@@ -25,11 +25,11 @@ For the detailed developer specification, see [SPEC.md](SPEC.md).
 
 ### Install from the deb package (the GUI app; recommended)
 
-Download `tvjp_0.7.1-1_amd64.deb` from the GitHub releases page
+Download `tvjp_0.7.2-1_amd64.deb` from the GitHub releases page
 (https://github.com/zeroshiki-muse/tvjp/releases) and run:
 
 ```sh
-sudo dpkg -i tvjp_0.7.1-1_amd64.deb
+sudo dpkg -i tvjp_0.7.2-1_amd64.deb
 ```
 
 The deb installs: the binary (`/usr/bin/tvjp`; the old name `tv-viewer` is

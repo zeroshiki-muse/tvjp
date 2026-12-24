@@ -89,7 +89,7 @@
   `channels.toml` は保持される。`make install FEATURES=cef` で CEF ランタイム
   も入る)
 - deb: `./scripts/build-deb.sh` で `deb/` に作る (git 管理外。
-  リビジョンはスクリプト内の `DEB_VERSION`。現在は 0.7.1-1)。
+  リビジョンはスクリプト内の `DEB_VERSION`。現在は 0.7.2-1)。
   `sudo dpkg -i` での実インストールテストはできないため、dpkg-deb
   での検証と展開後のスモークテストで代用する。deb をリビルドするたびに、
   報告に deb ファイルのフルパスとインストールコマンドを書くこと。

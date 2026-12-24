@@ -1,5 +1,13 @@
 # CHANGELOG — TVJP 開発の経緯
 
+## 0.7.2 (2026-12-25)
+
+- 英語版 README（0.7.1 の内容に加えて README を英語化）。python/README.md は英語が手前・日本語が後の構成にし、ルート README は日本語を主として英語版を README.en.md として分離。PyPI の long_description が初めて英語から始まる。
+- リリース手順のドキュメント化：RELEASE.md を新規作成（バージョンバンプ、タグ打ち、release.yml の流れ、検証、失敗時の復旧）。AGENTS.md / SPEC.md にも役割とリンクを追加。
+- pyproject.toml のバージョン同期：`python/pyproject.toml` の version と `python/src/tvjp/__init__.py` の `__version__` をリリース版に合わせ、`.dev0` を廃止。
+- release.yml のコメント修正：ヘッダーコメントを実際の挙動に合わせた（PyPI 公開はタグ push のときだけ。動作自体は変更なし）。
+- ドキュメントのバージョン記述の更新：README.md / README.en.md の deb ファイル名、python/README.md のバージョン記述、AGENTS.md / SPEC.md の現状バージョンの記述を 0.7.2 に合わせた。
+
 ## 0.7.1 (2026-12-25)
 
 - README 更新のみのリリース（コード変更なし）。GitHub リリース 0.7.0 と PyPI 0.7.0 の公開後に行ったドキュメント更新をまとめたもの。
