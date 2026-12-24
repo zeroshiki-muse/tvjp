@@ -171,6 +171,13 @@ jobs:
         uses: RalfG/python-wheels-manylinux-build@v0.7.1-manylinux_2_28_x86_64
         with:
           python-versions: 'cp311-cp311'
+          # The manylinux container python has neither setuptools nor
+          # wheel, and pip-wheel-args uses --no-build-isolation, so
+          # pip does NOT install the build backend on its own
+          # (2026-12-25: ModuleNotFoundError: No module named
+          # 'setuptools' -> metadata-generation-failed). Install
+          # them explicitly as build requirements.
+          build-requirements: 'setuptools wheel'
           # Dev libraries cargo build -p tvjp needs inside the
           # container (wayland/alsa/fontconfig via pkg-config, X11/GL
           # for eframe; libssl/libudev are NOT needed - no such
