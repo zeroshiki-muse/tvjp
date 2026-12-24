@@ -3,6 +3,7 @@
 ## Unreleased
 
 - チャンネル名に「SPORT」を含むものはスポーツ扱いにする（例：ABEMA「MOTOR SPORT」。従来は「SPORTS」のみ）。
+- Embedded Wayland Server の入力対応：(a) カーソル形状 — Chrome が要求するカーソル形状（cursor-shape-v1 / wp_cursor_shape_manager_v1）をホスト側ウィンドウのカーソルに反映（入力欄では I ビーム）。(b) コピペ — wl_data_device のクリップボード橋渡しを実装（Chrome の選択範囲をホストへ、ホストのクリップボードを Chrome へ）。(c) IME — text-input-v3（zwp_text_input_manager_v3）をサーバー側で実装し、ホスト IME（IBus/Mozc）の preedit / commit / delete-surrounding を Chrome へ橋渡し。テスト用 HTML `tests/input_probe.html`（副作用のない input / textarea）を追加し、プローブテストで全項目を確認。
 
 ## 0.7.2 (2026-12-25)
 
