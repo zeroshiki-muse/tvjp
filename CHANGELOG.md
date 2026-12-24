@@ -1,5 +1,12 @@
 # CHANGELOG — TVJP 開発の経緯
 
+## 停止ボタンをステータスバーへ移動し■/▶トグルに (n1、2026-12-24)
+
+- 2026-12-24 ~16:22 JST の指示の項目1を実装した。チャンネル一覧上部にあった「停止」ボタンをステータスバーへ移動し、再生中は■、停止中は▶のトグルにした。停止中は隣に「○ 停止中」を表示する。まだ何も再生していないときは▶は押せない。ワンセグ・Webのどちらにも効く。
+- 内部処理 (`src/app.rs`): `ViewerApp::stop_playback()` / `resume_playback()` / `is_playing()` を追加 (後のメディアキー項目がこの名前で呼ぶ)。停止したチャンネルは `last_played` に覚え、再開はそこから行う。Web (selenium-chrome) はメイン `<video>` を `v.pause()` / `v.play()` で止め・再開する (Chrome は開いたまま。`play()` を拒否するプレイヤーではチャンネルを開き直す)。CEF は `about:blank` へ、Servo はウィンドウを閉じ、再開は開き直す。ワンセグ/ファイルは受信・再生を止め、再開は再受信 (ライブ放送のため一時停止はできない)。チャンネル切替・終了時の全停止は従来通り `stop_playback_inner(true)`。メイン `<video>` の選択規則と `VIDEO_STATE_JS` / `VIDEO_RESUME_JS` / `video_action_js` を `src/ffi.rs` から `src/chrome.rs` に移し、`ChromeBackend::pause_video` / `resume_video` / `video_state` として FFI のヘッドレス再生制御と共有した。
+- 検証: `cargo build --workspace --release` (default / `--features wayland` / `--no-default-features`) いずれも成功。`cargo test --workspace --release` は 81 passed (tvjp) + 2 passed (tv-player)、0 failed、11 ignored。録画 ch27 TS のヘッドレス復号は 424 フレーム (packets=1108、audio 663) で PASS。GUI (ネストした weston、Embedded Wayland Server 経路、wayland 有効ビルド) で 1seg ライブ ch27 と Web ABEMA NEWS の両方で ■ 停止・▶ 再開を確認した。1seg: ■ で `playing=false`、`shown` が 2872 で凍結、rx1seg 終了、`status="停止しました"`、▶ で再受信し `shown` 2872→3128 (fps 13.2)。Web: ABEMA NEWS がタイル内再生 (`frame_serial` 進行、`played=true`、`soundOn=true`、`fullscreen=true`)、■ でログ `stop_playback: chrome video paused: {... "paused": true}`、`frame_serial` 2399 で凍結、▶ でログ `resume_playback: chrome video resume: {... "paused": false}`、`frame_serial` 2533→2715。X11 フォールバック (Xvfb) でも 1seg ch27 が 14.1fps で再生し、ステータスバーの■が表示されることを確認した。検証中に旧ビルド (wayland 無効) で Chrome が別ウィンドウになり tvjp が覆われて SIGTERM が効かなくなる既存の問題に当たった (Embedded Wayland Server 経路では起きない)。また、Web 再生中にステータスバー左のサービス名が直前の 1seg のもの (NHK携帯G・東京) のままになる既存の表示の癖がある (右側の状態表示は Web のものに変わる)。いずれも今回の範囲外のため修正していない。
+- main 15c3c45 へ rebase 済み (競合は `src/chrome.rs` のみ。DRM 修正の `click_selector` と本項目の `pause_video` / `resume_video` / `video_state` の両方を残した)。GitHub リリースは作成していない。deb はリビルドしていない。
+
 ## DRM 軽量化テストの TVer 失敗の修正 (2026-12-24)
 
 - 2026-12-19 の指示の項目2 (次バッチの2) を 2026-12-24 に実装した。DRM 軽量化テストで TVer の VOD エピソード (https://tver.jp/episodes/ep9niwjqiy) が 150 秒以内に再生開始しなかった失敗を修正した。項目3の回帰ではない (無変更の 92334c2 でも再現済み)。

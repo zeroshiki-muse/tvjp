@@ -36,6 +36,16 @@ use crate::web::WebBrowser;
 #[cfg(feature = "cef")]
 use cef::{KeyEvent, KeyEventType, MouseButtonType};
 
+/// Channel to resume after a stop: the last channel started
+/// (1seg, web, or a --file path). Kept across `stop_playback`, so
+/// the status-bar toggle (and later the media keys) can resume it.
+#[derive(Clone)]
+enum LastPlayed {
+    Seg(Channel),
+    Web(WebChannel),
+    File(String),
+}
+
 pub struct ViewerApp {
     config: Arc<Config>,
     receiver: Option<Box<dyn Receiver>>,
@@ -157,6 +167,8 @@ pub struct ViewerApp {
     refresh_rx: MpscReceiver<RefreshResult>,
     refresh_tx: Sender<RefreshResult>,
     playing: bool,
+    /// Last channel started (see `LastPlayed`).
+    last_played: Option<LastPlayed>,
     file_mode: Option<String>,
 }
 
@@ -264,6 +276,7 @@ impl ViewerApp {
             refresh_rx,
             refresh_tx,
             playing: false,
+            last_played: None,
             file_mode: file_mode.clone(),
         };
         match AudioOutput::start() {
@@ -296,7 +309,7 @@ impl ViewerApp {
     }
 
     fn start_channel(&mut self, channel: &Channel) {
-        self.stop_playback();
+        self.stop_playback_inner(true);
         // 1seg needs both the receiver and the player library. Check
         // upfront so a missing piece is reported clearly instead of
         // starting the receiver (which would waste the tuner) or
@@ -316,6 +329,7 @@ impl ViewerApp {
         let mut receiver = Rx1segReceiver::new(self.config.clone());
         match receiver.start(channel) {
             Ok(()) => {
+                self.last_played = Some(LastPlayed::Seg(channel.clone()));
                 self.status = format!("受信開始: {} {}", channel.id, channel.name);
             }
             Err(e) => {
@@ -351,7 +365,7 @@ impl ViewerApp {
                 self.start_servo_channel(channel);
             }
             _ => {
-                self.stop_playback();
+                self.stop_playback_inner(true);
                 self.start_cef_channel(channel);
             }
         }
@@ -454,6 +468,7 @@ impl ViewerApp {
             web.set_user_agent(channel.user_agent.as_deref());
             web.load_url(&channel.url);
         }
+        self.last_played = Some(LastPlayed::Web(channel.clone()));
         self.current_web = Some(channel.clone());
         self.current = None;
         self.playing = true; // drives the repaint loop (pump + frames)
@@ -517,6 +532,7 @@ impl ViewerApp {
             channel.click_css.clone(),
             Instant::now(),
         ));
+        self.last_played = Some(LastPlayed::Web(channel.clone()));
         self.current_web = Some(channel.clone());
         self.current = None;
         self.playing = true; // drives the repaint loop (status polling)
@@ -579,6 +595,7 @@ impl ViewerApp {
                 }
             }
         }
+        self.last_played = Some(LastPlayed::Web(channel.clone()));
         self.current_web = Some(channel.clone());
         self.current = None;
         self.playing = true; // drives the repaint loop (status polling)
@@ -631,7 +648,8 @@ impl ViewerApp {
     }
 
     fn start_file(&mut self, path: &str) {
-        self.stop_playback();
+        self.stop_playback_inner(true);
+        self.last_played = Some(LastPlayed::File(path.to_string()));
         let receiver = FileReceiver::new(path.to_string());
         let channel = Channel {
             id: "file".to_string(),
@@ -689,15 +707,104 @@ impl ViewerApp {
         ));
     }
 
-    fn stop_playback(&mut self) {
-        self.stop_playback_inner(true);
+    /// Whether something is currently playing (the state the
+    /// status-bar ■/▶ toggle shows). This is the app-level state:
+    /// set when a channel starts, cleared by `stop_playback`.
+    /// (The media-key worker uses this same method.)
+    pub(crate) fn is_playing(&self) -> bool {
+        self.playing
     }
 
-    /// Stop everything. `close_external = false` keeps the
-    /// separate-window backends (Chrome / Servo) alive (a switch
-    /// between them, or between two channels on the same one); true
-    /// closes them (leaving for 1seg / CEF, stop, exit).
-    fn stop_playback_inner(&mut self, close_external: bool) {
+    /// Stop the current playback (status-bar ■ button; later the
+    /// media-key stop). The stopped channel stays the current one
+    /// and is remembered in `last_played`, so `resume_playback`
+    /// can restart it.
+    /// - Web (selenium-chrome): pause the page's main `<video>` in
+    ///   place; the Chrome window stays open so resume is instant.
+    /// - Web (CEF): blank the page (no pause API); Servo: close
+    ///   the window. Resume re-opens the channel.
+    /// - 1seg / file: stop the receiver + player (a live broadcast
+    ///   cannot be paused). Resume re-tunes the channel.
+    /// Channel switches and exit use `stop_playback_inner(true)`
+    /// (full teardown) instead.
+    pub(crate) fn stop_playback(&mut self) {
+        if self.is_chrome_channel() {
+            if let Some(chrome) = &self.chrome {
+                match chrome.pause_video(Duration::from_secs(10)) {
+                    Ok(v) => log::info!("stop_playback: chrome video paused: {v}"),
+                    Err(e) => log::warn!(
+                        "stop_playback: chrome pause failed ({e:#}); video may keep playing"
+                    ),
+                }
+            }
+            self.playing = false;
+        } else if self.current_web.is_some() {
+            #[cfg(feature = "cef")]
+            if let Some(web) = &self.web {
+                web.load_url("about:blank");
+            }
+            self.close_servo();
+            self.playing = false;
+        } else {
+            self.stop_oneseg();
+        }
+        self.status = "停止しました".to_string();
+    }
+
+    /// Resume the channel stopped by `stop_playback` (status-bar ▶
+    /// button; later the media-key play). No-op while playing or
+    /// when nothing has ever played.
+    /// - Web (selenium-chrome) with Chrome still open: press play
+    ///   on the main `<video>`; if the player refuses a bare
+    ///   `play()` (e.g. TVer aborts it) the channel is re-opened.
+    /// - Otherwise the last channel is started again (1seg
+    ///   re-tunes; CEF / Servo re-open).
+    pub(crate) fn resume_playback(&mut self) {
+        if self.playing {
+            return;
+        }
+        let Some(last) = self.last_played.clone() else {
+            return;
+        };
+        match last {
+            LastPlayed::Seg(ch) => self.start_channel(&ch),
+            LastPlayed::File(path) => self.start_file(&path),
+            LastPlayed::Web(w) => {
+                if self.is_chrome_channel() && self.chrome.is_some() {
+                    let mut resumed = false;
+                    if let Some(chrome) = &self.chrome {
+                        match chrome.resume_video(Duration::from_secs(15)) {
+                            Ok(v) => {
+                                let paused =
+                                    v.get("paused").and_then(|x| x.as_bool()).unwrap_or(true);
+                                log::info!("resume_playback: chrome video resume: {v}");
+                                resumed = !paused;
+                            }
+                            Err(e) => {
+                                log::warn!("resume_playback: chrome resume failed: {e:#}")
+                            }
+                        }
+                    }
+                    if resumed {
+                        self.playing = true;
+                        self.status = format!("再生中: {} {}", w.id, w.name);
+                    } else {
+                        self.start_web_channel(&w);
+                    }
+                } else {
+                    self.start_web_channel(&w);
+                }
+            }
+        }
+    }
+
+    /// Stop the 1seg receiver + player and silence the audio
+    /// queue. Leaves `current`, `current_web` and `last_played`
+    /// alone: the stopped channel stays the current one, so
+    /// `resume_playback` can restart it. Shared by the user-facing
+    /// `stop_playback` and the full teardown in
+    /// `stop_playback_inner`.
+    fn stop_oneseg(&mut self) {
         // Stop the receiver first: killing the flowgraph closes the FIFO,
         // which lets the decoder thread reach EOF and exit.
         if let Some(receiver) = self.receiver.take() {
@@ -707,6 +814,31 @@ impl ViewerApp {
             player.stop();
         }
         self.playing = false;
+        // Silence now: the old channel's queued audio must not bleed into
+        // the next channel (it would also offset the new audio clock).
+        if let Some(audio) = &self.audio {
+            audio.clear();
+        }
+        self.scheduler.reset();
+        self.audio_origin = None;
+        self.first_video_pts = None;
+        self.last_shown_pts = None;
+        self.audio_fwd_samples = 0;
+        // Drain events the old player queued. (start_player() replaces
+        // the channels, so a late Finished can no longer reach the new
+        // player; this drain is for the Stop path, where no new player
+        // starts.) Also drain queued audio chunks so they are not
+        // forwarded to the cpal queue after the stop.
+        while self.event_rx.try_recv().is_ok() {}
+        while self.audio_ev_rx.try_recv().is_ok() {}
+    }
+
+    /// Stop everything. `close_external = false` keeps the
+    /// separate-window backends (Chrome / Servo) alive (a switch
+    /// between them, or between two channels on the same one); true
+    /// closes them (leaving for 1seg / CEF, stop, exit).
+    fn stop_playback_inner(&mut self, close_external: bool) {
+        self.stop_oneseg();
         self.current = None;
         // Stop web media: navigate to about:blank so a web stream does
         // not keep playing behind the 1seg picture.
@@ -727,23 +859,6 @@ impl ViewerApp {
             self.close_chrome();
             self.close_servo();
         }
-        // Silence now: the old channel's queued audio must not bleed into
-        // the next channel (it would also offset the new audio clock).
-        if let Some(audio) = &self.audio {
-            audio.clear();
-        }
-        self.scheduler.reset();
-        self.audio_origin = None;
-        self.first_video_pts = None;
-        self.last_shown_pts = None;
-        self.audio_fwd_samples = 0;
-        // Drain events the old player queued. (start_player() replaces
-        // the channels, so a late Finished can no longer reach the new
-        // player; this drain is for the Stop path, where no new player
-        // starts.) Also drain queued audio chunks so they are not
-        // forwarded to the cpal queue after the stop.
-        while self.event_rx.try_recv().is_ok() {}
-        while self.audio_ev_rx.try_recv().is_ok() {}
     }
 
     fn audio_clock(&self) -> Option<f64> {
@@ -1936,11 +2051,11 @@ impl eframe::App for ViewerApp {
                     ui.label("更新中…");
                 }
             });
-            // horizontal_wrapped: 9 channels + stop + lock must not be
-            // clipped at 960 px window width (ch27 was cut off before).
+            // horizontal_wrapped: 9 channels must not be clipped at
+            // 960 px window width (ch27 was cut off before).
             ui.horizontal_wrapped(|ui| {
-                // 1seg (地デジ) channels, and the stop / status /
-                // audio controls, are only shown in the 総合 genre:
+                // 1seg (地デジ) channels, and the audio controls,
+                // are only shown in the 総合 genre:
                 // 1seg exists only there. This may revert if BS/CS
                 // channels are added later (they would need these
                 // controls in their own genre too).
@@ -1969,17 +2084,6 @@ impl eframe::App for ViewerApp {
                             let ch = ch.clone();
                             self.start_channel(&ch);
                         }
-                    }
-                    ui.separator();
-                    if ui.button("停止").clicked() {
-                        self.stop_playback();
-                        self.status = "停止しました".to_string();
-                    }
-                    ui.separator();
-                    // The lock/sync status lives on the playing channel's
-                    // button; only the stopped state is shown here.
-                    if !self.playing {
-                        ui.label("○ 停止中");
                     }
                     ui.separator();
                     ui.label("音声:");
@@ -2058,6 +2162,28 @@ impl eframe::App for ViewerApp {
                 self.service_info.service_name.clone()
             };
             ui.horizontal(|ui| {
+                // Play/stop toggle (moved here from the channel list,
+                // 2026-12-24): ■ while playing, ▶ while stopped.
+                // Works for 1seg and web channels alike. Disabled
+                // when nothing has ever played (nothing to resume).
+                let label = if self.is_playing() { "■" } else { "▶" };
+                let can_toggle = self.is_playing() || self.last_played.is_some();
+                if ui
+                    .add_enabled(can_toggle, egui::Button::new(label))
+                    .clicked()
+                {
+                    if self.is_playing() {
+                        self.stop_playback();
+                    } else {
+                        self.resume_playback();
+                    }
+                }
+                // The lock/sync status lives on the playing channel's
+                // button; only the stopped state is shown here.
+                if !self.is_playing() && self.last_played.is_some() {
+                    ui.label("○ 停止中");
+                }
+                ui.separator();
                 ui.label(service);
                 if !self.service_info.event_title.is_empty() {
                     ui.separator();

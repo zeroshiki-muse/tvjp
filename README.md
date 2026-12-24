@@ -108,7 +108,7 @@ tvjp --file <録画TSファイル>
 ch23 テレ東 / ch24 テレ朝 / ch25 日テレ / ch26 NHK E / ch27 NHK G
 の 9ch、Web チャンネルは Rチャンネル、TVer ライブ、ABEMA、
 YouTube Live、NHK ONE、TBS FREE、ニコニコ生放送、Twitch などです。
-「停止」ボタンで再生を止められます。
+ステータスバーの ■ / ▶ ボタンで再生の停止・再開ができます（ワンセグ・Web共通）。再生中は ■、停止中は ▶ です。
 
 ### ジャンル
 

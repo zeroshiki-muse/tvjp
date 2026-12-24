@@ -46,7 +46,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::chrome::{ChromeBackend, ChromeState};
+use crate::chrome::{video_action_js, ChromeBackend, ChromeState, VIDEO_RESUME_JS, VIDEO_STATE_JS};
 use crate::config::Config;
 use crate::diagnostics::{diagnostics_json, wayland_status_json};
 use crate::refresh::{run_refresh, RefreshResult};
@@ -560,76 +560,6 @@ pub extern "C" fn tvjp_play_stop(session: *mut TvjpSession) {
     }
     let _ = std::fs::remove_dir_all(&boxed.profile_dir);
 }
-
-/// State of the page's main `<video>` (the player driver's
-/// selection rule: the largest video over 100x100 px), as JSON:
-/// `{"ok": true, "exists": true, "paused", "muted", "volume",
-/// "current_time", "duration", "ready_state", "width", "height"}`.
-/// No video yet (still loading) is `{"ok": true, "exists": false}`.
-const VIDEO_STATE_JS: &str = r#"return (() => {
-  const vs = Array.from(document.querySelectorAll('video')).filter(v => {
-    const r = v.getBoundingClientRect();
-    return r.width > 100 && r.height > 100;
-  });
-  if (!vs.length) return {exists: false};
-  vs.sort((a, b) => {
-    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
-    return (rb.width * rb.height) - (ra.width * ra.height);
-  });
-  const v = vs[0];
-  const r = v.getBoundingClientRect();
-  return {exists: true, paused: v.paused, muted: v.muted, volume: v.volume,
-    currentTime: v.currentTime, duration: v.duration,
-    readyState: v.readyState, width: r.width, height: r.height};
-})()"#;
-
-/// The video-state script with a synchronous action run on the main
-/// video first (e.g. `v.pause();`). String substitution, not
-/// format! (the JS braces would need escaping in a format string).
-fn video_action_js(action: &str) -> String {
-    VIDEO_STATE_JS.replacen(
-        "const v = vs[0];",
-        &format!("const v = vs[0];\n  {action}"),
-        1,
-    )
-}
-
-/// `v.play()` is a Promise: report the state only once it settles
-/// (resolved = playing, rejected = the player refused, e.g. TVer's
-/// `play()` abort). Runs via `execute_async`, so the last argument
-/// is the callback (same convention as the EME check).
-const VIDEO_RESUME_JS: &str = r#"(() => {
-  const done = arguments[arguments.length - 1];
-  const state = () => {
-    const vs = Array.from(document.querySelectorAll('video')).filter(v => {
-      const r = v.getBoundingClientRect();
-      return r.width > 100 && r.height > 100;
-    });
-    if (!vs.length) return {exists: false};
-    vs.sort((a, b) => {
-      const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
-      return (rb.width * rb.height) - (ra.width * ra.height);
-    });
-    const v = vs[0];
-    const r = v.getBoundingClientRect();
-    return {exists: true, paused: v.paused, muted: v.muted, volume: v.volume,
-      currentTime: v.currentTime, duration: v.duration,
-      readyState: v.readyState, width: r.width, height: r.height};
-  };
-  const vs = Array.from(document.querySelectorAll('video')).filter(v => {
-    const r = v.getBoundingClientRect();
-    return r.width > 100 && r.height > 100;
-  });
-  if (!vs.length) { done({exists: false}); return; }
-  vs.sort((a, b) => {
-    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
-    return (rb.width * rb.height) - (ra.width * ra.height);
-  });
-  const v = vs[0];
-  const p = v.play();
-  if (p && p.then) { p.then(() => done(state())).catch(() => done(state())); }
-  else { done(state()); }
-})()"#;
 
 /// Run `script` in the session's page and wrap the value in the
 /// `{"ok": true, "video": ...}` shape. NULL / closed sessions and
