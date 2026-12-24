@@ -888,16 +888,19 @@ pub(crate) const VIDEO_STATE_JS: &str = r#"return (() => {
 /// contenteditable: the selection range rect (exact).
 /// During composition the caret sits at the end of the preedit
 /// text, so the measured rect would be the conversion range's
-/// right edge; the script instead records the caret position at
-/// `compositionstart` (before the preedit text exists) and returns
-/// that while composing, so the candidate window sits at the
-/// conversion range's left edge.
+/// right edge. The script instead returns the range's left edge:
+/// the caret position recorded at `compositionstart` (before the
+/// preedit text exists), or — when the preedit text is known from
+/// `compositionupdate` — the caret minus the current preedit's
+/// length, re-derived on every read. The latter follows the range
+/// when part of it is confirmed and the composition keeps going
+/// with a shorter preedit (no new `compositionstart`).
 pub(crate) const CARET_RECT_JS: &str = r#"return (() => {
   // One-time install of composition listeners (idempotent): they
-  // record the caret position at compositionstart, before the
-  // preedit text exists, and clear it at compositionend.
+  // track the conversion range so the candidate window follows
+  // its left edge.
   if (!window.__tvjpIme) {
-    const measure = (el) => {
+    const measureUpTo = (el, end) => {
       if (!el) return null;
       if (el.isContentEditable) {
         const sel = window.getSelection();
@@ -917,8 +920,8 @@ pub(crate) const CARET_RECT_JS: &str = r#"return (() => {
       const pl = parseFloat(cs.paddingLeft) || 0;
       const pt = parseFloat(cs.paddingTop) || 0;
       const lh = parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) || 16) * 1.2;
-      const before = el.value.slice(0, el.selectionStart);
-      const lines = before.split('\n');
+      const before = el.value.slice(0, Math.max(0, end));
+      const lines = before.split('\\n');
       const lineIdx = lines.length - 1;
       let textW = 0;
       try {
@@ -932,25 +935,46 @@ pub(crate) const CARET_RECT_JS: &str = r#"return (() => {
       y = Math.min(Math.max(y, r.top), r.bottom - lh);
       return {x: x, y: y, w: 2, h: lh};
     };
-    const st = window.__tvjpIme = {composing: false, startRect: null, measure: measure};
+    const measure = (el) => measureUpTo(el, el.selectionStart);
+    const st = window.__tvjpIme = {composing: false, startRect: null, preeditText: '', measure: measure, measureUpTo: measureUpTo};
     document.addEventListener('compositionstart', (e) => {
       st.composing = true;
+      st.preeditText = '';
       const m = measure(e.target);
       st.startRect = m ? {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight} : null;
     }, true);
+    document.addEventListener('compositionupdate', (e) => {
+      // Remember the current preedit text: the conversion range
+      // starts preedit.length chars before the caret (which sits
+      // at the preedit's end). The start is re-derived from it on
+      // every read below, so the candidate window follows the
+      // range even when part of it is confirmed and the
+      // composition keeps going with a shorter preedit (no new
+      // compositionstart).
+      st.preeditText = e.data || '';
+    }, true);
     document.addEventListener('compositionend', () => {
       st.composing = false;
+      st.preeditText = '';
       st.startRect = null;
     }, true);
   }
   const st = window.__tvjpIme;
   const el = document.activeElement;
   if (!el) return null;
-  // During composition the caret sits at the end of the preedit
-  // text, but the candidate window belongs at the left edge of the
-  // conversion range: the caret position recorded at
-  // compositionstart (before the preedit text existed).
-  if (st.composing && st.startRect) return st.startRect;
+  // During composition the candidate window belongs at the left
+  // edge of the conversion range. Prefer the range derived from
+  // the current preedit (caret minus preedit length); fall back
+  // to the caret position recorded at compositionstart (before
+  // the preedit text existed), e.g. before the first
+  // compositionupdate or when the preedit text is unknown.
+  if (st.composing) {
+    if (st.preeditText && typeof el.selectionStart === 'number' && !el.isContentEditable) {
+      const m = st.measureUpTo(el, el.selectionStart - st.preeditText.length);
+      if (m) return {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight};
+    }
+    if (st.startRect) return st.startRect;
+  }
   const m = st.measure(el);
   if (!m) return null;
   return {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight};

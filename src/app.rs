@@ -183,7 +183,7 @@ pub struct ViewerApp {
     #[cfg(feature = "wayland")]
     ime_caret_rect: Option<(i32, i32, i32, i32)>,
     /// When the last caret-rect request was launched (throttle:
-    /// one per ~250 ms while a text input is active). Wayland-only.
+    /// one per ~100 ms while a text input is active). Wayland-only.
     #[cfg(feature = "wayland")]
     ime_caret_last_try: Option<Instant>,
     /// Attempts used for the current dirty volume (cap: 20).
@@ -1640,7 +1640,7 @@ impl ViewerApp {
     }
 
     /// Poll the in-flight caret-rect request (if any) and launch a
-    /// new one when due. Throttled to ~250 ms while a text input is
+    /// new one when due. Throttled to ~100 ms while a text input is
     /// active; the caret moves as the user types, so the candidate
     /// window follows with at most that lag. (Only compiled with
     /// the `wayland` feature.)
@@ -1671,7 +1671,7 @@ impl ViewerApp {
         if self.ime_caret_rx.is_none() {
             let due = match self.ime_caret_last_try {
                 None => true,
-                Some(t) => t.elapsed() >= Duration::from_millis(250),
+                Some(t) => t.elapsed() >= Duration::from_millis(100),
             };
             if due {
                 if let Some(rx) = self.chrome.as_ref().map(|c| c.caret_rect_async()) {
@@ -1905,6 +1905,12 @@ impl ViewerApp {
                         // and carry nothing the bridge needs.
                         _ => {}
                     }
+                    // The caret moved (or is about to): re-poll the
+                    // JS caret rect promptly instead of waiting for
+                    // the throttle, so the host IME candidate window
+                    // follows a preedit/commit (e.g. a partial
+                    // confirm) without lag.
+                    self.ime_caret_last_try = None;
                 }
                 _ => {}
             }
@@ -1925,7 +1931,7 @@ impl ViewerApp {
             // never sends one to our server (verified in the probe:
             // the rect stays (0,0,0,0) even with a focused field),
             // so fall back to the JS-measured caret rect, polled
-            // (throttled, ~250 ms) while the text input is active.
+            // (throttled, ~100 ms) while the text input is active.
             // Without either, the rect is (0,0,0,0) and maps to the
             // tile's top-left corner, as before.
             self.poll_ime_caret_rect();

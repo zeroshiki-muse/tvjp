@@ -190,6 +190,10 @@ pub enum InputEvent {
     ImePreedit { text: String, cursor_begin: i32, cursor_end: i32 },
     /// Host IME commit: forward as commit_string + done.
     ImeCommit(String),
+    /// Host IME partial commit (probe only): commit + new preedit
+    /// in a single text-input batch (commit_string +
+    /// preedit_string + one done), as a host IME sends it.
+    ImeCommitPreedit { commit: String, preedit: String, cursor_begin: i32, cursor_end: i32 },
     /// Host IME surrounding-text deletion (chars, converted to
     /// bytes by the server): delete_surrounding_text + done.
     ImeDeleteSurrounding { before_chars: u32, after_chars: u32 },
@@ -358,6 +362,24 @@ impl EmbeddedServer {
     /// Forward a host IME commit to Chrome's text input.
     pub fn ime_commit(&self, text: String) {
         let _ = self.input_tx.send(InputEvent::ImeCommit(text));
+    }
+
+    /// Forward a host IME partial commit to Chrome's text input as
+    /// a single batch (probe only).
+    #[cfg(test)]
+    pub fn ime_commit_preedit(
+        &self,
+        commit: String,
+        preedit: String,
+        cursor_begin: i32,
+        cursor_end: i32,
+    ) {
+        let _ = self.input_tx.send(InputEvent::ImeCommitPreedit {
+            commit,
+            preedit,
+            cursor_begin,
+            cursor_end,
+        });
     }
 
     /// Forward a host IME surrounding-text deletion to Chrome.
@@ -2377,6 +2399,13 @@ impl CompositorState {
                     ti.commit_string(Some(text.clone()));
                 });
             }
+            InputEvent::ImeCommitPreedit { commit, preedit, cursor_begin, cursor_end } => {
+                log::info!("[wl] IME partial commit {commit:?} + preedit {preedit:?}");
+                self.send_text_input(|ti| {
+                    ti.commit_string(Some(commit.clone()));
+                    ti.preedit_string(Some(preedit.clone()), cursor_begin, cursor_end);
+                });
+            }
             InputEvent::ImeDeleteSurrounding { before_chars, after_chars } => {
                 // delete_surrounding_text counts bytes; egui counts
                 // chars. Convert with the surrounding text Chrome
@@ -3468,6 +3497,209 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
                 "JS caret rect after commit is {caret_post:?}, want x 210..240"
             )),
         }
+
+        // (d) partial confirm (半分確定): start a new composition,
+        // convert, then confirm only the first part and leave the
+        // rest as preedit. The candidate window must follow the
+        // remaining conversion range's start. Log the DOM
+        // composition events to see what Chrome actually does:
+        // does a partial confirm fire a new compositionstart, or
+        // does the composition continue with compositionupdate?
+        probe_eval(
+            &driver,
+            "window.__tvjpProbeLog=[]; const el=document.getElementById('t'); for (const ty of ['compositionstart','compositionupdate','compositionend']) { el.addEventListener(ty, (e) => { window.__tvjpProbeLog.push([ty, e.data, el.value, el.selectionStart, el.selectionEnd]); }); } return true;",
+        )
+        .await;
+        server.ime_preedit("かんじ".to_string(), 0, 9);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let val5 = probe_eval(&driver, "return document.getElementById('t').value;").await;
+        eprintln!("PROBE [input] value after preedit かんじ: {val5:?} (want \"pasted-123あかんじ\")");
+        if val5.as_str() != Some("pasted-123あかんじ") {
+            failures.push(format!("preedit かんじ gave {val5:?}, want \"pasted-123あかんじ\""));
+        }
+        let caret_pre2 = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let px2 = caret_pre2.get("x").and_then(|v| v.as_f64());
+        eprintln!("PROBE [input] JS caret rect during preedit かんじ={caret_pre2:?} (want x 215..235, the preedit start)");
+        match px2 {
+            Some(x) if (215.0..235.0).contains(&x) => {}
+            _ => failures.push(format!(
+                "JS caret rect during preedit かんじ is {caret_pre2:?}, want x 215..235 (preedit start)"
+            )),
+        }
+        // Partial confirm: commit only "漢", keep "字" as preedit.
+        // This is what the GUI does for a host IME partial commit:
+        // one text-input batch per egui ImeEvent (commit + done,
+        // then preedit + done).
+        server.ime_commit("漢".to_string());
+        server.ime_preedit("字".to_string(), 0, 3);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let comp_log = probe_eval(&driver, "return window.__tvjpProbeLog;").await;
+        eprintln!("PROBE [input] composition events: {comp_log:?}");
+        let comp2 = probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); return {v: el.value, s: el.selectionStart, e: el.selectionEnd};",
+        )
+        .await;
+        eprintln!("PROBE [input] after partial confirm: {comp2:?} (want value \"pasted-123あ漢字\")");
+        if comp2.get("v").and_then(|v| v.as_str()) != Some("pasted-123あ漢字") {
+            failures.push(format!("partial confirm gave {comp2:?}, want value \"pasted-123あ漢字\""));
+        }
+        let caret_part = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let qx2 = caret_part.get("x").and_then(|v| v.as_f64());
+        eprintln!("PROBE [input] JS caret rect after partial confirm={caret_part:?} (want x 235..255, the remaining preedit start)");
+        match qx2 {
+            Some(x) if (235.0..255.0).contains(&x) => {}
+            _ => failures.push(format!(
+                "JS caret rect after partial confirm is {caret_part:?}, want x 235..255 (remaining preedit start)"
+            )),
+        }
+        // Finish the composition so the field is left clean.
+        server.ime_commit("字".to_string());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let val6 = probe_eval(&driver, "return document.getElementById('t').value;").await;
+        eprintln!("PROBE [input] value after final commit: {val6:?} (want \"pasted-123あ漢字\")");
+        if val6.as_str() != Some("pasted-123あ漢字") {
+            failures.push(format!("final commit gave {val6:?}, want \"pasted-123あ漢字\""));
+        }
+
+        // (d2) partial confirm as a SINGLE text-input batch
+        // (commit_string + preedit_string + one done), as a host
+        // IME sends it: does Chrome continue the composition
+        // (compositionupdate only) instead of ending and restarting
+        // it? If so, the recorded composition-start rect stays
+        // stale and the candidate window does not move.
+        probe_eval(&driver, "window.__tvjpProbeLog=[]; return true;").await;
+        server.ime_preedit("さしす".to_string(), 0, 9);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let val7 = probe_eval(&driver, "return document.getElementById('t').value;").await;
+        eprintln!("PROBE [input] value after preedit さしす: {val7:?} (want \"pasted-123あ漢字さしす\")");
+        if val7.as_str() != Some("pasted-123あ漢字さしす") {
+            failures.push(format!("preedit さしす gave {val7:?}, want \"pasted-123あ漢字さしす\""));
+        }
+        let caret_pre3 = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let px3 = caret_pre3.get("x").and_then(|v| v.as_f64());
+        eprintln!("PROBE [input] JS caret rect during preedit さしす={caret_pre3:?} (want x 255..275, the preedit start)");
+        match px3 {
+            Some(x) if (255.0..275.0).contains(&x) => {}
+            _ => failures.push(format!(
+                "JS caret rect during preedit さしす is {caret_pre3:?}, want x 255..275 (preedit start)"
+            )),
+        }
+        server.ime_commit_preedit("差".to_string(), "しす".to_string(), 0, 6);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let comp_log2 = probe_eval(&driver, "return window.__tvjpProbeLog;").await;
+        eprintln!("PROBE [input] composition events (single batch): {comp_log2:?}");
+        let comp3 = probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); return {v: el.value, s: el.selectionStart, e: el.selectionEnd};",
+        )
+        .await;
+        eprintln!("PROBE [input] after single-batch partial confirm: {comp3:?} (want value \"pasted-123あ漢字差しす\")");
+        if comp3.get("v").and_then(|v| v.as_str()) != Some("pasted-123あ漢字差しす") {
+            failures.push(format!("single-batch partial confirm gave {comp3:?}, want value \"pasted-123あ漢字差しす\""));
+        }
+        let caret_part2 = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let qx3 = caret_part2.get("x").and_then(|v| v.as_f64());
+        eprintln!("PROBE [input] JS caret rect after single-batch partial confirm={caret_part2:?} (want x 275..295, the remaining preedit start)");
+        match qx3 {
+            Some(x) if (275.0..295.0).contains(&x) => {}
+            _ => failures.push(format!(
+                "JS caret rect after single-batch partial confirm is {caret_part2:?}, want x 275..295 (remaining preedit start)"
+            )),
+        }
+        server.ime_commit("しす".to_string());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let val8 = probe_eval(&driver, "return document.getElementById('t').value;").await;
+        eprintln!("PROBE [input] value after final commit 2: {val8:?} (want \"pasted-123あ漢字差しす\")");
+        if val8.as_str() != Some("pasted-123あ漢字差しす") {
+            failures.push(format!("final commit 2 gave {val8:?}, want \"pasted-123あ漢字差しす\""));
+        }
+
+        // (d3) partial confirm WITH the conversion step first
+        // (preedit かんじ -> converted preedit 漢字), as a real
+        // IME does: convert, then confirm only the first part.
+        // Clear the field first so the x positions stay simple.
+        probe_eval(&driver, "const el=document.getElementById('t'); el.value=''; window.__tvjpProbeLog=[]; return true;").await;
+        server.ime_preedit("たちつ".to_string(), 0, 9);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        server.ime_preedit("太刀つ".to_string(), 0, 9);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let val9 = probe_eval(&driver, "return document.getElementById('t').value;").await;
+        eprintln!("PROBE [input] value after convert to 太刀つ: {val9:?} (want \"太刀つ\")");
+        if val9.as_str() != Some("太刀つ") {
+            failures.push(format!("convert gave {val9:?}, want \"太刀つ\""));
+        }
+        let caret_pre4 = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let px4 = caret_pre4.get("x").and_then(|v| v.as_f64());
+        eprintln!("PROBE [input] JS caret rect during converted preedit={caret_pre4:?} (want x 100..120, the preedit start)");
+        match px4 {
+            Some(x) if (100.0..120.0).contains(&x) => {}
+            _ => failures.push(format!(
+                "JS caret rect during converted preedit is {caret_pre4:?}, want x 100..120 (preedit start)"
+            )),
+        }
+        server.ime_commit_preedit("太刀".to_string(), "つ".to_string(), 0, 3);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let comp_log3 = probe_eval(&driver, "return window.__tvjpProbeLog;").await;
+        eprintln!("PROBE [input] composition events (convert + partial): {comp_log3:?}");
+        let comp4 = probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); return {v: el.value, s: el.selectionStart, e: el.selectionEnd};",
+        )
+        .await;
+        eprintln!("PROBE [input] after convert + partial confirm: {comp4:?} (want value \"太刀つ\")");
+        if comp4.get("v").and_then(|v| v.as_str()) != Some("太刀つ") {
+            failures.push(format!("convert + partial confirm gave {comp4:?}, want value \"太刀つ\""));
+        }
+        let caret_part3 = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let qx4 = caret_part3.get("x").and_then(|v| v.as_f64());
+        eprintln!("PROBE [input] JS caret rect after convert + partial confirm={caret_part3:?} (want x 135..155, the remaining preedit start)");
+        match qx4 {
+            Some(x) if (135.0..155.0).contains(&x) => {}
+            _ => failures.push(format!(
+                "JS caret rect after convert + partial confirm is {caret_part3:?}, want x 135..155 (remaining preedit start)"
+            )),
+        }
+        server.ime_commit("つ".to_string());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let val10 = probe_eval(&driver, "return document.getElementById('t').value;").await;
+        eprintln!("PROBE [input] value after final commit 3: {val10:?} (want \"太刀つ\")");
+        if val10.as_str() != Some("太刀つ") {
+            failures.push(format!("final commit 3 gave {val10:?}, want \"太刀つ\""));
+        }
+
+        // (d4) partial confirm with delete_surrounding_text, as
+        // some IMEs send it to remove the old preedit before
+        // committing part of it.
+        probe_eval(&driver, "const el=document.getElementById('t'); el.value=''; window.__tvjpProbeLog=[]; return true;").await;
+        server.ime_preedit("かんじ".to_string(), 0, 9);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        server.ime_delete_surrounding(3, 0);
+        server.ime_commit("漢".to_string());
+        server.ime_preedit("字".to_string(), 0, 3);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let comp_log4 = probe_eval(&driver, "return window.__tvjpProbeLog;").await;
+        eprintln!("PROBE [input] composition events (delete + partial): {comp_log4:?}");
+        let comp5 = probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); return {v: el.value, s: el.selectionStart, e: el.selectionEnd};",
+        )
+        .await;
+        eprintln!("PROBE [input] after delete + partial confirm: {comp5:?} (want value \"漢字\")");
+        if comp5.get("v").and_then(|v| v.as_str()) != Some("漢字") {
+            failures.push(format!("delete + partial confirm gave {comp5:?}, want value \"漢字\""));
+        }
+        let caret_part4 = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let qx5 = caret_part4.get("x").and_then(|v| v.as_f64());
+        eprintln!("PROBE [input] JS caret rect after delete + partial confirm={caret_part4:?} (want x 115..135, the remaining preedit start)");
+        match qx5 {
+            Some(x) if (115.0..135.0).contains(&x) => {}
+            _ => failures.push(format!(
+                "JS caret rect after delete + partial confirm is {caret_part4:?}, want x 115..135 (remaining preedit start)"
+            )),
+        }
+        server.ime_commit("字".to_string());
+        tokio::time::sleep(Duration::from_millis(500)).await;
 
         let _ = driver.quit().await;
         let _ = child.kill();
