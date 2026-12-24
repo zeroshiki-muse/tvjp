@@ -21,6 +21,7 @@
 #
 # The 1seg regression test is NOT run here (the recorded TS fixture is
 # not committed); DRM light tests and weston GUI tests stay manual
+# (local machine).
 name: Release
 
 on:
@@ -47,6 +48,10 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
+      - name: Register cargo test problem matcher
+        # Surfaces the failing test name / compile error as a run
+        # annotation (job logs are not fetchable via the API).
+        run: echo "::add-matcher::.github/matchers/cargo-test.json"
       - name: Install build dependencies
         run: |
           sudo apt-get update

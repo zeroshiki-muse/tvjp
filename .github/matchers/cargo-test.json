@@ -1,0 +1,1 @@
+{"problemMatcher":[{"owner":"cargo-test-failure","pattern":[{"message":1,"regexp":"^test (\\S+) \\.\\.\\. FAILED$"}],"severity":"error"},{"owner":"cargo-test-compile-error","pattern":[{"message":2,"regexp":"^error(\\[[A-Z0-9]+\\])?: (.*)$"}],"severity":"error"}]}
