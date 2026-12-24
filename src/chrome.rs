@@ -900,7 +900,13 @@ pub(crate) const CARET_RECT_JS: &str = r#"return (() => {
   // track the conversion range so the candidate window follows
   // its left edge.
   if (!window.__tvjpIme) {
-    const measureUpTo = (el, end) => {
+    // One shared 2D context for text measurement: creating a
+    // canvas per measurement (up to 3 per eval, every 100 ms) kept
+    // Chrome's main thread busy and made input feel laggy. The
+    // font is set per measurement (it can differ per element).
+    let sharedCtx = null;
+    try { sharedCtx = document.createElement('canvas').getContext('2d'); } catch (e) { sharedCtx = null; }
+    const measureUpTo = (el, end, cache) => {
       if (!el) return null;
       if (el.isContentEditable) {
         const sel = window.getSelection();
@@ -912,9 +918,13 @@ pub(crate) const CARET_RECT_JS: &str = r#"return (() => {
       const tag = el.tagName;
       if (tag !== 'INPUT' && tag !== 'TEXTAREA') return null;
       if (typeof el.selectionStart !== 'number') return null;
-      const r = el.getBoundingClientRect();
+      // `cache` (computed once per eval by the read path below)
+      // shares the bounding rect and computed style across the
+      // start/end/caret measurements of one eval; without it each
+      // call re-reads style and forces layout.
+      const r = cache ? cache.r : el.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) return null;
-      const cs = getComputedStyle(el);
+      const cs = cache ? cache.cs : getComputedStyle(el);
       const bl = parseFloat(cs.borderLeftWidth) || 0;
       const bt = parseFloat(cs.borderTopWidth) || 0;
       const pl = parseFloat(cs.paddingLeft) || 0;
@@ -924,18 +934,19 @@ pub(crate) const CARET_RECT_JS: &str = r#"return (() => {
       const lines = before.split('\\n');
       const lineIdx = lines.length - 1;
       let textW = 0;
-      try {
-        const ctx = document.createElement('canvas').getContext('2d');
-        ctx.font = cs.font;
-        textW = ctx.measureText(lines[lineIdx]).width;
-      } catch (e) { textW = 0; }
+      if (sharedCtx) {
+        try {
+          sharedCtx.font = cs.font;
+          textW = sharedCtx.measureText(lines[lineIdx]).width;
+        } catch (e) { textW = 0; }
+      }
       let x = r.left + bl + pl + textW - (el.scrollLeft || 0);
       let y = r.top + bt + pt + lineIdx * lh - (el.scrollTop || 0);
       x = Math.min(Math.max(x, r.left), r.right - 2);
       y = Math.min(Math.max(y, r.top), r.bottom - lh);
       return {x: x, y: y, w: 2, h: lh};
     };
-    const measure = (el) => measureUpTo(el, el.selectionStart);
+    const measure = (el, cache) => measureUpTo(el, el.selectionStart, cache);
     // Where the preedit sits in the value, relative to the caret.
     // Returns the preedit's start index, or null when it cannot be
     // determined. The caret is at the preedit's end while typing
@@ -1038,33 +1049,50 @@ pub(crate) const CARET_RECT_JS: &str = r#"return (() => {
   // position recorded at compositionstart (before the preedit
   // text existed), e.g. before the first compositionupdate or
   // when the preedit text is unknown.
+  // One style/rect lookup per eval, shared by the start/end/caret
+  // measurements below (each used to re-read style and force
+  // layout). Content-editable elements ignore the cache (their
+  // measurement uses the selection range instead).
+  const cache = (!el.isContentEditable && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && typeof el.selectionStart === 'number')
+    ? {cs: getComputedStyle(el), r: el.getBoundingClientRect()}
+    : null;
   let r = null;
   let endX = null;
+  let rIsCaret = false;
   if (st.composing) {
     if (st.preeditText && typeof el.selectionStart === 'number' && !el.isContentEditable) {
       const idx = st.preeditStartIdx(el, st.preeditText);
       if (idx !== null) {
-        const m = st.measureUpTo(el, idx);
+        const m = st.measureUpTo(el, idx, cache);
         if (m) r = {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight};
-        const me = st.measureUpTo(el, idx + st.preeditText.length);
+        const me = st.measureUpTo(el, idx + st.preeditText.length, cache);
         if (me) endX = me.x;
       }
     }
     if (!r && st.startRect) r = st.startRect;
   }
   if (!r) {
-    const m = st.measure(el);
+    const m = st.measure(el, cache);
     if (!m) return {log: drain()};
     r = {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight};
+    rIsCaret = true;
   }
   // Also report the conversion range's end (ex) while composing:
   // the caret is at the range's start after a fcitx5 partial
   // confirm, so the caret x is not the end. The Rust side uses
   // the range's end to predict the new range start the moment a
   // commit arrives, before the next JS poll can confirm it.
-  // Outside a composition, ex is the caret, as before.
-  const caret = st.measure(el);
-  const ex = endX !== null ? endX : (caret ? caret.x : r.x);
+  // Outside a composition, ex is the caret, as before. The caret
+  // is only measured when neither the range end nor the caret
+  // rect itself already gives it (it used to be measured on every
+  // eval, a third layout/style pass for nothing).
+  let ex;
+  if (endX !== null) ex = endX;
+  else if (rIsCaret) ex = r.x;
+  else {
+    const caret = st.measure(el, cache);
+    ex = caret ? caret.x : r.x;
+  }
   return {x: r.x, y: r.y, w: r.w, h: r.h, vw: r.vw, vh: r.vh, ex: ex, co: st.composing ? 1 : 0, log: drain()};
 })()"#;
 

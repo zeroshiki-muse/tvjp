@@ -206,6 +206,14 @@ pub struct ViewerApp {
     /// Wayland-only.
     #[cfg(feature = "wayland")]
     ime_composing: bool,
+    /// Prediction hold (old range-start surface x, deadline):
+    /// after a commit-time prediction, poll results that still
+    /// show the old start ran before the commit reached the page
+    /// and must not overwrite the prediction (see
+    /// predict_ime_commit_rect). None = no prediction held.
+    /// Wayland-only.
+    #[cfg(feature = "wayland")]
+    ime_predict_hold: Option<(i32, Instant)>,
     /// Last surface rect offered to the host IME, for change-only
     /// logging. Wayland-only.
     #[cfg(feature = "wayland")]
@@ -391,6 +399,8 @@ impl ViewerApp {
             ime_caret_end_x: None,
             #[cfg(feature = "wayland")]
             ime_composing: false,
+            #[cfg(feature = "wayland")]
+            ime_predict_hold: None,
             #[cfg(feature = "wayland")]
             ime_offered_rect: None,
             #[cfg(feature = "wayland")]
@@ -1678,10 +1688,14 @@ impl ViewerApp {
     }
 
     /// Poll the in-flight caret-rect request (if any) and launch a
-    /// new one when due. Throttled to ~100 ms while a text input is
-    /// active; the caret moves as the user types, so the candidate
-    /// window follows with at most that lag. (Only compiled with
-    /// the `wayland` feature.)
+    /// new one when due. Throttled to ~100 ms while a composition
+    /// is active (the caret moves as the user types, so the
+    /// candidate window follows with at most that lag) and ~500 ms
+    /// when idle (the rect is then only the next composition's
+    /// starting point, and an IME event forces an immediate
+    /// re-poll). A prediction hold (see predict_ime_commit_rect)
+    /// keeps stale poll results from overwriting a commit-time
+    /// prediction. (Only compiled with the `wayland` feature.)
     #[cfg(feature = "wayland")]
     fn poll_ime_caret_rect(&mut self) {
         // Drain a finished request: parse {x,y,w,h,vw,vh} (CSS px)
@@ -1691,21 +1705,45 @@ impl ViewerApp {
                 Ok(Ok(v)) => {
                     self.ime_caret_rx = None;
                     if let Some(sr) = parse_caret_rect(&v, self.web_size) {
-                        self.ime_caret_rect = Some(sr);
-                        // Conversion range end and composition flag,
-                        // for the commit-time prediction below.
-                        let vw = v.get("vw").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        if vw > 0.0 {
-                            if let Some(ex) = v.get("ex").and_then(|v| v.as_f64()) {
-                                self.ime_caret_end_x =
-                                    Some((ex * self.web_size.0 as f64 / vw).round() as i32);
+                        // Prediction hold (see predict_ime_commit_rect):
+                        // a result that still shows the old range start
+                        // ran before the commit reached the page, so it
+                        // must not overwrite the prediction. The JS log
+                        // below is still drained; only the rect state is
+                        // held back. Any other result confirms the commit
+                        // and clears the hold; the hold also expires on
+                        // its own so a dropped commit cannot freeze the
+                        // rect for good.
+                        let hold = self.ime_predict_hold;
+                        let stale = match hold {
+                            Some((sx, deadline)) => {
+                                if Instant::now() >= deadline {
+                                    self.ime_predict_hold = None;
+                                    false
+                                } else {
+                                    !Self::ime_caret_poll_apply(Some(sx), sr.0)
+                                }
                             }
+                            None => false,
+                        };
+                        if !stale {
+                            self.ime_predict_hold = None;
+                            self.ime_caret_rect = Some(sr);
+                            // Conversion range end and composition flag,
+                            // for the commit-time prediction below.
+                            let vw = v.get("vw").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            if vw > 0.0 {
+                                if let Some(ex) = v.get("ex").and_then(|v| v.as_f64()) {
+                                    self.ime_caret_end_x =
+                                        Some((ex * self.web_size.0 as f64 / vw).round() as i32);
+                                }
+                            }
+                            self.ime_composing = v
+                                .get("co")
+                                .and_then(|v| v.as_i64())
+                                .map(|c| c != 0)
+                                .unwrap_or(false);
                         }
-                        self.ime_composing = v
-                            .get("co")
-                            .and_then(|v| v.as_i64())
-                            .map(|c| c != 0)
-                            .unwrap_or(false);
                     }
                     // Drain the JS composition-event log (kinds,
                     // lengths and positions only, never the typed
@@ -1742,13 +1780,17 @@ impl ViewerApp {
             }
         }
         // Launch a new request when none is in flight and the
-        // throttle has elapsed.
+        // throttle has elapsed. While a composition is active the
+        // candidate window follows the caret, so poll every
+        // ~100 ms; when idle the rect is only the next
+        // composition's starting point (and an IME event forces an
+        // immediate re-poll), so ~500 ms is enough. Polling every
+        // 100 ms while idle kept a WebDriver eval on Chrome's main
+        // thread for no visible benefit, and the rect offers made
+        // fcitx5 re-send empty preedits.
         if self.ime_caret_rx.is_none() {
-            let due = match self.ime_caret_last_try {
-                None => true,
-                Some(t) => t.elapsed() >= Duration::from_millis(100),
-            };
-            if due {
+            let elapsed_ms = self.ime_caret_last_try.map(|t| t.elapsed().as_millis());
+            if Self::ime_caret_poll_due(elapsed_ms, self.ime_composing) {
                 if let Some(rx) = self.chrome.as_ref().map(|c| c.caret_rect_async()) {
                     self.ime_caret_rx = Some(rx);
                     self.ime_caret_last_try = Some(Instant::now());
@@ -1785,6 +1827,42 @@ impl ViewerApp {
         }
     }
 
+    /// Whether a new caret-rect poll may launch: `last_try_ms` is
+    /// the time since the last launch (None when an IME event
+    /// forces an immediate re-poll), `composing` whether a
+    /// composition is active. While composing, poll every ~100 ms
+    /// so the candidate window follows the caret; when idle, every
+    /// ~500 ms (the rect is only the next composition's starting
+    /// point, and an IME event re-polls immediately). (Wayland-only.)
+    #[cfg(feature = "wayland")]
+    fn ime_caret_poll_due(last_try_ms: Option<u128>, composing: bool) -> bool {
+        match last_try_ms {
+            None => true,
+            Some(ms) => {
+                if composing {
+                    ms >= 100
+                } else {
+                    ms >= 500
+                }
+            }
+        }
+    }
+
+    /// Whether a caret-rect poll result should be applied when a
+    /// prediction hold is active: a result whose x is still the old
+    /// range start (`hold_sx`) ran before the commit reached the
+    /// page, so it must not overwrite the prediction. `hold_sx` is
+    /// None when no prediction is held. A result within 2 px of the
+    /// old start counts as the old start (the JS x is a float, the
+    /// surface x is rounded). (Wayland-only.)
+    #[cfg(feature = "wayland")]
+    fn ime_caret_poll_apply(hold_sx: Option<i32>, result_x: i32) -> bool {
+        match hold_sx {
+            Some(sx) => (result_x - sx).abs() > 2,
+            None => true,
+        }
+    }
+
     /// After a host IME commit of `committed_chars` chars, move the
     /// offered caret rect to the remaining conversion range's start
     /// (see `predict_ime_commit_start_x`). Runs in the same frame
@@ -1809,6 +1887,20 @@ impl ViewerApp {
             return;
         };
         self.ime_caret_rect = Some((nx, sy, sw, sh));
+        // Hold the prediction against stale poll results: a poll
+        // launched before the commit (or executed before Chrome
+        // applied it, which took ~190 ms in the real-desktop log)
+        // still reports the old range start, and applying it would
+        // yank the candidate window back to where it was (the
+        // 406 -> 326 -> 406 flicker). While the hold is active,
+        // poll results that still show the old start are ignored
+        // (see poll_ime_caret_rect); the first result showing
+        // anything else confirms the commit and clears it. The
+        // hold expires on its own so a dropped commit cannot
+        // freeze the rect for good.
+        if nx != sx {
+            self.ime_predict_hold = Some((sx, Instant::now() + Duration::from_millis(1000)));
+        }
         self.ime_log_line(format!(
             "[ime] predict commit chars={committed_chars} preedit={preedit_chars} start_x {sx}->{nx}"
         ));
@@ -2036,6 +2128,13 @@ impl ViewerApp {
                 // reaches Chrome.
                 egui::Event::Ime(ime) => {
                     use egui::ImeEvent;
+                    // Whether this event moved the caret (or is about
+                    // to): only then is an immediate re-poll of the JS
+                    // caret rect worthwhile. An empty preedit changes
+                    // nothing in Chrome (fcitx5 sends one before every
+                    // commit and repeats them after the composition
+                    // ends), so it does not force one.
+                    let mut repoll = false;
                     match ime {
                         ImeEvent::Preedit { text, active_range_chars } => {
                             let (begin, end) = match active_range_chars {
@@ -2062,6 +2161,7 @@ impl ViewerApp {
                             // preedit keeps the previous length
                             // (fcitx5 sends one before a commit).
                             let nchars = text.chars().count();
+                            repoll = nchars > 0;
                             self.ime_preedit_chars = Self::next_ime_preedit_chars(
                                 self.ime_preedit_chars,
                                 nchars,
@@ -2073,6 +2173,7 @@ impl ViewerApp {
                         }
                         ImeEvent::Commit(text) => {
                             let nchars = text.chars().count();
+                            repoll = true;
                             // Predict the new range start NOW, in
                             // the same frame the commit is forwarded:
                             // the host IME may position its candidate
@@ -2085,6 +2186,7 @@ impl ViewerApp {
                             server.ime_commit(text);
                         }
                         ImeEvent::DeleteSurrounding { before_chars, after_chars } => {
+                            repoll = true;
                             self.ime_log_line(format!(
                                 "[ime] fwd delete before={before_chars} after={after_chars}"
                             ));
@@ -2101,8 +2203,12 @@ impl ViewerApp {
                     // JS caret rect promptly instead of waiting for
                     // the throttle, so the host IME candidate window
                     // follows a preedit/commit (e.g. a partial
-                    // confirm) without lag.
-                    self.ime_caret_last_try = None;
+                    // confirm) without lag. An empty preedit does not
+                    // move the caret (see above), so it does not
+                    // force a re-poll.
+                    if repoll {
+                        self.ime_caret_last_try = None;
+                    }
                 }
                 _ => {}
             }
@@ -2163,6 +2269,7 @@ impl ViewerApp {
             self.ime_preedit_chars = None;
             self.ime_caret_end_x = None;
             self.ime_composing = false;
+            self.ime_predict_hold = None;
             self.ime_offered_rect = None;
         }
     }
@@ -3496,5 +3603,37 @@ mod tests {
         assert_eq!(ViewerApp::next_ime_preedit_chars(Some(2), 0), Some(2));
         assert_eq!(ViewerApp::next_ime_preedit_chars(Some(2), 1), Some(1));
         assert_eq!(ViewerApp::next_ime_preedit_chars(None, 3), Some(3));
+    }
+
+    #[test]
+    #[cfg(feature = "wayland")]
+    fn ime_caret_poll_due_timing() {
+        use super::ViewerApp;
+        // An IME event forces an immediate re-poll whatever the
+        // state; otherwise the rate is ~100 ms while composing
+        // and ~500 ms when idle.
+        assert!(ViewerApp::ime_caret_poll_due(None, false));
+        assert!(ViewerApp::ime_caret_poll_due(None, true));
+        assert!(!ViewerApp::ime_caret_poll_due(Some(0), true));
+        assert!(!ViewerApp::ime_caret_poll_due(Some(99), true));
+        assert!(ViewerApp::ime_caret_poll_due(Some(100), true));
+        assert!(!ViewerApp::ime_caret_poll_due(Some(499), false));
+        assert!(ViewerApp::ime_caret_poll_due(Some(500), false));
+    }
+
+    #[test]
+    #[cfg(feature = "wayland")]
+    fn ime_caret_poll_apply_hold() {
+        use super::ViewerApp;
+        // No hold: every result applies. With a hold, a result
+        // still showing the old range start is stale (it ran
+        // before the commit reached the page) and must not
+        // overwrite the prediction; anything else applies.
+        assert!(ViewerApp::ime_caret_poll_apply(None, 326));
+        assert!(!ViewerApp::ime_caret_poll_apply(Some(326), 326));
+        assert!(!ViewerApp::ime_caret_poll_apply(Some(326), 328));
+        assert!(ViewerApp::ime_caret_poll_apply(Some(326), 329));
+        assert!(ViewerApp::ime_caret_poll_apply(Some(326), 406));
+        assert!(ViewerApp::ime_caret_poll_apply(Some(326), 278));
     }
 }

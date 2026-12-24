@@ -3889,6 +3889,141 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
             )),
         }
 
+        // (g) post-commit rect stability: after a full commit the
+        // candidate window is gone, but the offered rect must keep
+        // tracking the caret. The real-desktop log showed it
+        // drifting (406 -> 390 -> 358 -> 278) with no JS
+        // composition events, which looked like a measurement bug.
+        // It is the user deleting the committed text: Backspace
+        // fires no insertCompositionText, so nothing is logged.
+        // Verify the rect follows the caret down as chars are
+        // deleted (and that the value really shrinks with it).
+        probe_click(&server, 150.0, 215.0).await;
+        probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); el.dispatchEvent(new CompositionEvent('compositionend', {data: ''})); el.value='漢字'; el.selectionStart=2; el.selectionEnd=2; return true;",
+        )
+        .await;
+        let caret_g0 = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let (gx0, gco0) = (
+            caret_g0.get("x").and_then(|v| v.as_f64()),
+            caret_g0.get("co").and_then(|v| v.as_i64()),
+        );
+        eprintln!("PROBE [input] JS caret rect after full commit={caret_g0:?} (want x 138..150, co 0)");
+        match (gx0, gco0) {
+            (Some(x), Some(co)) if (138.0..150.0).contains(&x) && co == 0 => {}
+            _ => failures.push(format!(
+                "JS caret rect after full commit is {caret_g0:?}, want x 138..150, co 0"
+            )),
+        }
+        probe_key(&server, 14).await; // Backspace (raw evdev)
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let comp_g1 = probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); return {v: el.value, s: el.selectionStart};",
+        )
+        .await;
+        let caret_g1 = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let gx1 = caret_g1.get("x").and_then(|v| v.as_f64());
+        eprintln!("PROBE [input] after 1 Backspace: {comp_g1:?} rect={caret_g1:?} (want value \"漢\", caret 1, x 118..130)");
+        if comp_g1.get("v").and_then(|v| v.as_str()) != Some("漢")
+            || comp_g1.get("s").and_then(|v| v.as_i64()) != Some(1)
+        {
+            failures.push(format!(
+                "after 1 Backspace got {comp_g1:?}, want value \"漢\", caret 1"
+            ));
+        }
+        match gx1 {
+            Some(x) if (118.0..130.0).contains(&x) => {}
+            _ => failures.push(format!(
+                "JS caret rect after 1 Backspace is {caret_g1:?}, want x 118..130"
+            )),
+        }
+        probe_key(&server, 14).await; // Backspace (raw evdev)
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let comp_g2 = probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); return {v: el.value, s: el.selectionStart};",
+        )
+        .await;
+        let caret_g2 = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let gx2 = caret_g2.get("x").and_then(|v| v.as_f64());
+        eprintln!("PROBE [input] after 2 Backspaces: {comp_g2:?} rect={caret_g2:?} (want value \"\", caret 0, x 98..110)");
+        if comp_g2.get("v").and_then(|v| v.as_str()) != Some("")
+            || comp_g2.get("s").and_then(|v| v.as_i64()) != Some(0)
+        {
+            failures.push(format!(
+                "after 2 Backspaces got {comp_g2:?}, want value \"\", caret 0"
+            ));
+        }
+        match gx2 {
+            Some(x) if (98.0..110.0).contains(&x) => {}
+            _ => failures.push(format!(
+                "JS caret rect after 2 Backspaces is {caret_g2:?}, want x 98..110"
+            )),
+        }
+
+        // (h) eval cost: how long one CARET_RECT_JS round-trip
+        // takes through WebDriver, against a trivial `return 1`
+        // baseline (the WebDriver/DevTools overhead alone), plus
+        // the in-page cost of the measurement functions
+        // themselves. The app polls this script every 100 ms while
+        // a text input is active, so its cost is the main-thread
+        // time stolen from the page on every poll. Printed, not
+        // asserted: the numbers are the measurement.
+        let eval_stats = |dts: &[std::time::Duration]| -> (f64, f64, f64, f64) {
+            let mut ms: Vec<f64> = dts.iter().map(|d| d.as_secs_f64() * 1000.0).collect();
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let n = ms.len();
+            let mean = ms.iter().sum::<f64>() / n as f64;
+            (mean, ms[n / 2], ms[(n * 95 / 100).min(n - 1)], ms[n - 1])
+        };
+        let mut dts = Vec::new();
+        for _ in 0..30 {
+            let t0 = std::time::Instant::now();
+            let _ = probe_eval(&driver, "return 1;").await;
+            dts.push(t0.elapsed());
+        }
+        let (b_mean, b_p50, b_p95, b_max) = eval_stats(&dts);
+        eprintln!("PROBE [input] eval cost baseline `return 1`: mean={b_mean:.2}ms p50={b_p50:.2}ms p95={b_p95:.2}ms max={b_max:.2}ms (n=30)");
+        // Idle (not composing): value "漢字", caret at the end.
+        probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); el.value='漢字'; el.selectionStart=2; el.selectionEnd=2; return true;",
+        )
+        .await;
+        let mut dts = Vec::new();
+        for _ in 0..30 {
+            let t0 = std::time::Instant::now();
+            let _ = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+            dts.push(t0.elapsed());
+        }
+        let (i_mean, i_p50, i_p95, i_max) = eval_stats(&dts);
+        eprintln!("PROBE [input] eval cost CARET_RECT_JS idle: mean={i_mean:.2}ms p50={i_p50:.2}ms p95={i_p95:.2}ms max={i_max:.2}ms (n=30)");
+        // Composing: remaining preedit "字" at caret 1.
+        probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); el.dispatchEvent(new CompositionEvent('compositionstart', {data: ''})); el.dispatchEvent(new InputEvent('input', {inputType: 'insertCompositionText', data: '字'})); return true;",
+        )
+        .await;
+        let mut dts = Vec::new();
+        for _ in 0..30 {
+            let t0 = std::time::Instant::now();
+            let _ = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+            dts.push(t0.elapsed());
+        }
+        let (c_mean, c_p50, c_p95, c_max) = eval_stats(&dts);
+        eprintln!("PROBE [input] eval cost CARET_RECT_JS composing: mean={c_mean:.2}ms p50={c_p50:.2}ms p95={c_p95:.2}ms max={c_max:.2}ms (n=30)");
+        // In-page self-time of the measurement functions (no
+        // WebDriver round-trip): 200 iterations of one caret
+        // measure + two measureUpTo calls, per iteration.
+        let self_ms = probe_eval(
+            &driver,
+            "return (() => { const st = window.__tvjpIme; if (!st) return -1; const el = document.activeElement; if (!el || typeof el.selectionStart !== 'number') return -2; const t0 = performance.now(); for (let i = 0; i < 200; i++) { st.measure(el); st.measureUpTo(el, 0); st.measureUpTo(el, el.selectionStart); } return (performance.now() - t0) / 200; })();",
+        )
+        .await;
+        eprintln!("PROBE [input] eval cost JS self-time per (measure + 2x measureUpTo): {self_ms:?}ms");
+
         probe_eval(
             &driver,
             "const el=document.getElementById('t'); el.dispatchEvent(new CompositionEvent('compositionend', {data: ''})); el.value=''; return true;",
