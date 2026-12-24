@@ -3789,7 +3789,19 @@ mod tests {
                 Some("/usr/bin/chromedriver".to_string())
             );
         }
-        // Chrome: the snap stub on PATH is skipped.
+        // Chrome: the snap stub on PATH is skipped. Use a scratch
+        // PATH dir with a stub-shaped driver: the real /usr/bin must
+        // not be used here, because on a machine with a real
+        // chromedriver installed (e.g. a CI runner) the PATH lookup
+        // legitimately finds it.
+        let path_dir = std::env::temp_dir().join(format!(
+            "tvjp-chromedriver-test-path-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path_dir);
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::write(path_dir.join("chromedriver"), "#!/bin/sh\n# snap stub\n").unwrap();
+        let path_var = std::ffi::OsString::from(&path_dir);
         assert_eq!(
             resolve_chromedriver_binary(
                 Some(BrowserKind::Chrome),
@@ -3797,10 +3809,24 @@ mod tests {
                 Some(Path::new("/nonexistent-home")),
                 None,
                 Path::new("/nonexistent-system-chromedriver"),
-                Some(OsStr::new("/usr/bin"))
+                Some(path_var.as_os_str())
             ),
             None
         );
+        // A real (non-stub) driver on PATH IS found for Chrome.
+        std::fs::write(path_dir.join("chromedriver"), "fake chromedriver").unwrap();
+        assert_eq!(
+            resolve_chromedriver_binary(
+                Some(BrowserKind::Chrome),
+                None,
+                Some(Path::new("/nonexistent-home")),
+                None,
+                Path::new("/nonexistent-system-chromedriver"),
+                Some(path_var.as_os_str())
+            ),
+            Some(path_dir.join("chromedriver").to_string_lossy().into_owned())
+        );
+        let _ = std::fs::remove_dir_all(&path_dir);
         // Env override wins for either browser.
         assert_eq!(
             resolve_chromedriver_binary(
@@ -3832,6 +3858,13 @@ mod tests {
         std::fs::create_dir_all(packaged.parent().unwrap()).unwrap();
         std::fs::write(&packaged, "fake chromedriver").unwrap();
         let no_system = root.join("no-such-system-chromedriver");
+        // An empty scratch PATH dir: the real /usr/bin must not be
+        // used here, because on a machine with a real chromedriver
+        // installed (e.g. a CI runner) the PATH lookup legitimately
+        // finds it and the last assertion (None) would fail.
+        let path_dir = root.join("path");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let path_var = std::ffi::OsString::from(&path_dir);
         let expected_packaged = exe_dir
             .join("../lib/tvjp/chromedriver")
             .to_string_lossy()
@@ -3844,7 +3877,7 @@ mod tests {
                 Some(Path::new("/nonexistent-home")),
                 Some(&exe_dir),
                 &no_system,
-                Some(OsStr::new("/usr/bin"))
+                Some(path_var.as_os_str())
             ),
             Some(expected_packaged)
         );
@@ -3860,7 +3893,7 @@ mod tests {
                 Some(&home),
                 Some(&exe_dir),
                 &no_system,
-                Some(OsStr::new("/usr/bin"))
+                Some(path_var.as_os_str())
             ),
             Some(user_driver.to_string_lossy().into_owned())
         );
@@ -3874,7 +3907,7 @@ mod tests {
                 Some(Path::new("/nonexistent-home")),
                 Some(&exe_dir),
                 &user_driver,
-                Some(OsStr::new("/usr/bin"))
+                Some(path_var.as_os_str())
             ),
             Some(user_driver.to_string_lossy().into_owned())
         );
@@ -3887,7 +3920,7 @@ mod tests {
                 Some(Path::new("/nonexistent-home")),
                 Some(&exe_dir),
                 &no_system,
-                Some(OsStr::new("/usr/bin"))
+                Some(path_var.as_os_str())
             ),
             None
         );
