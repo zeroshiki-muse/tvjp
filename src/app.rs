@@ -172,6 +172,20 @@ pub struct ViewerApp {
     web_volume_rx: Option<std::sync::mpsc::Receiver<anyhow::Result<serde_json::Value>>>,
     /// When the last volume-apply attempt was launched (1/s throttle).
     web_volume_last_try: Option<Instant>,
+    /// In-flight async caret-rect read for the host IME (None =
+    /// none running). Wayland-only: the host IME candidate window
+    /// position comes from this when Chrome sends no cursor
+    /// rectangle (which it never does to our server).
+    #[cfg(feature = "wayland")]
+    ime_caret_rx: Option<std::sync::mpsc::Receiver<anyhow::Result<serde_json::Value>>>,
+    /// Last JS-measured caret rect, in Chrome surface pixels.
+    /// Wayland-only.
+    #[cfg(feature = "wayland")]
+    ime_caret_rect: Option<(i32, i32, i32, i32)>,
+    /// When the last caret-rect request was launched (throttle:
+    /// one per ~250 ms while a text input is active). Wayland-only.
+    #[cfg(feature = "wayland")]
+    ime_caret_last_try: Option<Instant>,
     /// Attempts used for the current dirty volume (cap: 20).
     web_volume_tries: u32,
     /// channels.toml path, for saving audio_mode changes.
@@ -337,6 +351,12 @@ impl ViewerApp {
             web_volume_dirty: false,
             web_volume_rx: None,
             web_volume_last_try: None,
+            #[cfg(feature = "wayland")]
+            ime_caret_rx: None,
+            #[cfg(feature = "wayland")]
+            ime_caret_rect: None,
+            #[cfg(feature = "wayland")]
+            ime_caret_last_try: None,
             web_volume_tries: 0,
             config_path,
             genre_filter: "総合".to_string(),
@@ -1570,6 +1590,98 @@ impl ViewerApp {
         egui::Rect::from_center_size(response_rect.center(), ps)
     }
 
+    /// Map a Chrome text-input cursor rectangle (surface pixels)
+    /// to egui points inside the web tile: the surface is painted
+    /// 1:1 into `tile`, so the rect is the surface fraction times
+    /// the tile size, offset by the tile origin. This is what the
+    /// host IME uses for the candidate window position (via
+    /// egui-winit -> winit set_ime_cursor_area -> the host
+    /// compositor's text-input-v3). A (0,0,0,0) surface rect maps
+    /// to the tile's top-left corner, which is exactly the
+    /// reported bug (candidate window at the top-left).
+    /// (Only compiled with the `wayland` feature.)
+    #[cfg(feature = "wayland")]
+    fn ime_cursor_rect(
+        tile: egui::Rect,
+        web_size: (u32, u32),
+        surface_rect: (i32, i32, i32, i32),
+    ) -> egui::Rect {
+        let (sw, sh) = (web_size.0 as f32, web_size.1 as f32);
+        if sw <= 0.0 || sh <= 0.0 {
+            return tile;
+        }
+        egui::Rect::from_min_size(
+            egui::pos2(
+                tile.min.x + (surface_rect.0 as f32 / sw) * tile.width(),
+                tile.min.y + (surface_rect.1 as f32 / sh) * tile.height(),
+            ),
+            egui::vec2(
+                ((surface_rect.2.max(1)) as f32 / sw) * tile.width(),
+                ((surface_rect.3.max(1)) as f32 / sh) * tile.height(),
+            ),
+        )
+    }
+
+    /// Which surface-pixel rect to offer the host IME: Chrome's
+    /// text-input-v3 cursor rectangle when it sent one, else the
+    /// JS-measured caret rect, else (0,0,0,0) (which maps to the
+    /// tile's top-left corner, as before).
+    /// (Only compiled with the `wayland` feature.)
+    #[cfg(feature = "wayland")]
+    fn ime_surface_rect(
+        chrome_rect: (i32, i32, i32, i32),
+        js_rect: Option<(i32, i32, i32, i32)>,
+    ) -> (i32, i32, i32, i32) {
+        if chrome_rect != (0, 0, 0, 0) {
+            chrome_rect
+        } else {
+            js_rect.unwrap_or((0, 0, 0, 0))
+        }
+    }
+
+    /// Poll the in-flight caret-rect request (if any) and launch a
+    /// new one when due. Throttled to ~250 ms while a text input is
+    /// active; the caret moves as the user types, so the candidate
+    /// window follows with at most that lag. (Only compiled with
+    /// the `wayland` feature.)
+    #[cfg(feature = "wayland")]
+    fn poll_ime_caret_rect(&mut self) {
+        // Drain a finished request: parse {x,y,w,h,vw,vh} (CSS px)
+        // into surface pixels and keep it as the fallback rect.
+        if let Some(rx) = &self.ime_caret_rx {
+            match rx.try_recv() {
+                Ok(Ok(v)) => {
+                    self.ime_caret_rx = None;
+                    if let Some(sr) = parse_caret_rect(&v, self.web_size) {
+                        self.ime_caret_rect = Some(sr);
+                    }
+                }
+                Ok(Err(e)) => {
+                    log::debug!("[wl] caret rect eval failed: {e:#}");
+                    self.ime_caret_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ime_caret_rx = None;
+                }
+            }
+        }
+        // Launch a new request when none is in flight and the
+        // throttle has elapsed.
+        if self.ime_caret_rx.is_none() {
+            let due = match self.ime_caret_last_try {
+                None => true,
+                Some(t) => t.elapsed() >= Duration::from_millis(250),
+            };
+            if due {
+                if let Some(rx) = self.chrome.as_ref().map(|c| c.caret_rect_async()) {
+                    self.ime_caret_rx = Some(rx);
+                    self.ime_caret_last_try = Some(Instant::now());
+                }
+            }
+        }
+    }
+
     /// Forward egui pointer/keyboard input over the web tile to CEF.
     fn forward_web_input(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         #[cfg(feature = "wayland")]
@@ -1808,21 +1920,17 @@ impl ViewerApp {
         // per-frame state, and clearing it disables the host IME.
         let (ime_active, ime_rect, ime_password) = server.text_input_state();
         if ime_active {
-            let (sw, sh) = (self.web_size.0 as f32, self.web_size.1 as f32);
-            let cursor_rect = if sw > 0.0 && sh > 0.0 {
-                egui::Rect::from_min_size(
-                    egui::pos2(
-                        rect.min.x + (ime_rect.0 as f32 / sw) * rect.width(),
-                        rect.min.y + (ime_rect.1 as f32 / sh) * rect.height(),
-                    ),
-                    egui::vec2(
-                        ((ime_rect.2.max(1)) as f32 / sw) * rect.width(),
-                        ((ime_rect.3.max(1)) as f32 / sh) * rect.height(),
-                    ),
-                )
-            } else {
-                rect
-            };
+            // Caret rect for the host IME: prefer the cursor
+            // rectangle Chrome sent via text-input-v3, but Chrome
+            // never sends one to our server (verified in the probe:
+            // the rect stays (0,0,0,0) even with a focused field),
+            // so fall back to the JS-measured caret rect, polled
+            // (throttled, ~250 ms) while the text input is active.
+            // Without either, the rect is (0,0,0,0) and maps to the
+            // tile's top-left corner, as before.
+            self.poll_ime_caret_rect();
+            let surface_rect = Self::ime_surface_rect(ime_rect, self.ime_caret_rect);
+            let cursor_rect = Self::ime_cursor_rect(rect, self.web_size, surface_rect);
             let purpose = if ime_password {
                 egui::IMEPurpose::Password
             } else {
@@ -1836,6 +1944,12 @@ impl ViewerApp {
                     should_interrupt_composition: false,
                 });
             });
+        } else {
+            // No text input: drop any in-flight caret request and
+            // the stale rect, so the next activation starts clean.
+            self.ime_caret_rx = None;
+            self.ime_caret_rect = None;
+            self.ime_caret_last_try = None;
         }
     }
 
@@ -2873,6 +2987,35 @@ impl eframe::App for ViewerApp {
 /// (Only compiled with the `wayland` feature: the only caller is
 /// the embedded-Wayland forwarding path.)
 #[cfg(feature = "wayland")]
+/// Parse a CARET_RECT_JS result `{x, y, w, h, vw, vh}` (CSS px)
+/// into a surface-pixel rect `(x, y, w, h)`, scaling by the
+/// surface/viewport ratio. Returns None for null / malformed.
+/// (Only compiled with the `wayland` feature.)
+#[cfg(feature = "wayland")]
+fn parse_caret_rect(v: &serde_json::Value, web_size: (u32, u32)) -> Option<(i32, i32, i32, i32)> {
+    let o = v.as_object()?;
+    let (x, y, w, h) = (
+        o.get("x")?.as_f64()?,
+        o.get("y")?.as_f64()?,
+        o.get("w")?.as_f64()?,
+        o.get("h")?.as_f64()?,
+    );
+    let (vw, vh) = (o.get("vw")?.as_f64()?, o.get("vh")?.as_f64()?);
+    if !(vw > 0.0) || !(vh > 0.0) {
+        return None;
+    }
+    let (sw, sh) = (web_size.0 as f64, web_size.1 as f64);
+    if sw <= 0.0 || sh <= 0.0 {
+        return None;
+    }
+    Some((
+        (x * sw / vw).round() as i32,
+        (y * sh / vh).round() as i32,
+        (w * sw / vw).round().max(1.0) as i32,
+        (h * sh / vh).round().max(1.0) as i32,
+    ))
+}
+
 fn key_forwarded_to_chrome(key: egui::Key) -> bool {
     key != egui::Key::F11
 }
@@ -2983,5 +3126,79 @@ mod tests {
         assert!(key_forwarded_to_chrome(egui::Key::Enter));
         assert!(key_forwarded_to_chrome(egui::Key::Escape));
         assert!(key_forwarded_to_chrome(egui::Key::F5));
+    }
+
+    #[test]
+    #[cfg(feature = "wayland")]
+    fn ime_cursor_rect_maps_surface_px_to_tile_points() {
+        use super::ViewerApp;
+        use eframe::egui;
+        // Tile at (10,50), 960x542 points; surface 960x542 px
+        // (ppp=1): caret (212,203,2,24) px -> (222,253,2,24) pts.
+        let tile = egui::Rect::from_min_size(
+            egui::pos2(10.0, 50.0),
+            egui::vec2(960.0, 542.0),
+        );
+        let r = ViewerApp::ime_cursor_rect(tile, (960, 542), (212, 203, 2, 24));
+        assert!((r.min.x - 222.0).abs() < 0.01);
+        assert!((r.min.y - 253.0).abs() < 0.01);
+        assert!((r.width() - 2.0).abs() < 0.01);
+        assert!((r.height() - 24.0).abs() < 0.01);
+        // ppp=2: surface 1920x1084 px, same tile in points.
+        let r2 = ViewerApp::ime_cursor_rect(tile, (1920, 1084), (424, 406, 4, 48));
+        assert!((r2.min.x - 222.0).abs() < 0.01);
+        assert!((r2.min.y - 253.0).abs() < 0.01);
+        assert!((r2.width() - 2.0).abs() < 0.01);
+        assert!((r2.height() - 24.0).abs() < 0.01);
+        // Zero-size surface falls back to the whole tile.
+        let r3 = ViewerApp::ime_cursor_rect(tile, (0, 0), (212, 203, 2, 24));
+        assert_eq!(r3, tile);
+    }
+
+    #[test]
+    #[cfg(feature = "wayland")]
+    fn ime_surface_rect_prefers_chrome_rect_then_js_rect() {
+        use super::ViewerApp;
+        // Chrome sent a rect: use it.
+        assert_eq!(
+            ViewerApp::ime_surface_rect((100, 200, 2, 24), Some((150, 203, 2, 24))),
+            (100, 200, 2, 24)
+        );
+        // Chrome sent nothing: fall back to the JS caret rect.
+        assert_eq!(
+            ViewerApp::ime_surface_rect((0, 0, 0, 0), Some((150, 203, 2, 24))),
+            (150, 203, 2, 24)
+        );
+        // Neither: (0,0,0,0), which maps to the tile's top-left.
+        assert_eq!(
+            ViewerApp::ime_surface_rect((0, 0, 0, 0), None),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "wayland")]
+    fn parse_caret_rect_scales_css_px_to_surface_px() {
+        use super::parse_caret_rect;
+        use serde_json::json;
+        // 1:1 (surface 1280x720, viewport 1280x720).
+        assert_eq!(
+            parse_caret_rect(
+                &json!({"x": 213.0, "y": 203.0, "w": 2.0, "h": 24.0, "vw": 1280.0, "vh": 720.0}),
+                (1280, 720)
+            ),
+            Some((213, 203, 2, 24))
+        );
+        // 2x surface (1920x1080 surface, 960x540 viewport).
+        assert_eq!(
+            parse_caret_rect(
+                &json!({"x": 106.5, "y": 101.5, "w": 1.0, "h": 12.0, "vw": 960.0, "vh": 540.0}),
+                (1920, 1080)
+            ),
+            Some((213, 203, 2, 24))
+        );
+        // null / malformed -> None.
+        assert_eq!(parse_caret_rect(&json!(null), (1280, 720)), None);
+        assert_eq!(parse_caret_rect(&json!({"x": 1.0}), (1280, 720)), None);
     }
 }

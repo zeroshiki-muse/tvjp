@@ -4,6 +4,7 @@
 
 - チャンネル名に「SPORT」を含むものはスポーツ扱いにする（例：ABEMA「MOTOR SPORT」。従来は「SPORTS」のみ）。
 - Embedded Wayland Server の入力対応：(a) カーソル形状 — Chrome が要求するカーソル形状（cursor-shape-v1 / wp_cursor_shape_manager_v1）をホスト側ウィンドウのカーソルに反映（入力欄では I ビーム）。(b) コピペ — wl_data_device のクリップボード橋渡しを実装（Chrome の選択範囲をホストへ、ホストのクリップボードを Chrome へ）。(c) IME — text-input-v3（zwp_text_input_manager_v3）をサーバー側で実装し、ホスト IME（IBus/Mozc）の preedit / commit / delete-surrounding を Chrome へ橋渡し。テスト用 HTML `tests/input_probe.html`（副作用のない input / textarea）を追加し、プローブテストで全項目を確認。
+- IME の変換候補ウィンドウの位置：Chrome は text-input-v3 の set_cursor_rectangle を送ってこない（WAYLAND_DEBUG で確認。compositor の done 応答ありでも送らない）ため、サーバー側の rect は (0,0,0,0) のままで候補ウィンドウがタイル左上に出ていた。text-input-v3 の commit に対する done 応答をサーバー側で送るようにし（プロトコル上必須の ack）、それでも送られないため JS でキャレット位置を測るフォールバックを追加（CARET_RECT_JS：input/textarea は canvas によるテキスト幅測定、contenteditable は selection の rect）。GUI は Chrome の rect があればそれを、なければ JS の rect をホスト IME に渡す（250ms 間隔でポーリング）。
 
 ## 0.7.2 (2026-12-25)
 

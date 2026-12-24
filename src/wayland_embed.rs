@@ -2043,7 +2043,17 @@ impl Dispatch<ZwpTextInputV3, ()> for CompositorState {
                 log::info!("[wl] text-input cursor rect {x},{y} {width}x{height}");
             }
             zwp_text_input_v3::Request::SetTextChangeCause { .. } => {}
-            zwp_text_input_v3::Request::Commit => {}
+            zwp_text_input_v3::Request::Commit => {
+                // text-input-v3: the compositor must ack a client
+                // state batch with `done`, or the client may hold
+                // back the next update. Chrome never sent
+                // set_cursor_rectangle while we acked nothing, so
+                // the host IME only ever saw the (0,0,0,0) rect and
+                // put the candidate window at the top-left.
+                log::debug!("[wl] text-input commit");
+                let serial = state.next_serial();
+                resource.done(serial);
+            }
             zwp_text_input_v3::Request::Destroy => {
                 state.text_inputs.remove(&resource.id());
             }
@@ -3370,10 +3380,35 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
         if !active {
             failures.push("text input never enabled after focusing the field".to_string());
         }
-        let (active_now, rect, password) = server.text_input_state();
+        // Chrome's own cursor rectangle: expected to stay
+        // (0,0,0,0) — Chrome never sends set_cursor_rectangle to
+        // our server (verified with WAYLAND_DEBUG), with or without
+        // the compositor's `done` ack. The GUI therefore falls back
+        // to the JS-measured caret rect (CARET_RECT_JS); check that
+        // one instead. The field holds "pasted-123" now and the
+        // caret is at its end, inside (100,200)-(400,230).
+        let (active_now, rect, _) = server.text_input_state();
         eprintln!(
-            "PROBE [input] text_input state active={active_now} rect={rect:?} password={password}"
+            "PROBE [input] text_input state active={active_now} rect={rect:?} (known: Chrome never sends one)"
         );
+        let caret = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let (cx, cy, ch, cvw) = (
+            caret.get("x").and_then(|v| v.as_f64()),
+            caret.get("y").and_then(|v| v.as_f64()),
+            caret.get("h").and_then(|v| v.as_f64()),
+            caret.get("vw").and_then(|v| v.as_f64()),
+        );
+        eprintln!("PROBE [input] JS caret rect={caret:?} (want x 150..300, y 195..235, h 10..40, vw 1280)");
+        match (cx, cy, ch, cvw) {
+            (Some(x), Some(y), Some(h), Some(vw))
+                if (150.0..300.0).contains(&x)
+                    && (195.0..235.0).contains(&y)
+                    && (10.0..40.0).contains(&h)
+                    && vw == 1280.0 => {}
+            _ => failures.push(format!(
+                "JS caret rect is {caret:?}, want x 150..300, y 195..235, h 10..40, vw 1280"
+            )),
+        }
         server.ime_preedit("か".to_string(), 0, 3);
         tokio::time::sleep(Duration::from_millis(500)).await;
         let val3 = probe_eval(&driver, "return document.getElementById('t').value;").await;

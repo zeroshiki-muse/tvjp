@@ -874,6 +874,55 @@ pub(crate) const VIDEO_STATE_JS: &str = r#"return (() => {
     loading: v.paused && v.currentTime === 0 && v.readyState < 3};
 })()"#;
 
+/// Caret rectangle of the focused text field, in CSS pixels, for
+/// the host IME candidate window. Chrome never sends
+/// zwp_text_input_v3 set_cursor_rectangle to our embedded server
+/// (verified with WAYLAND_DEBUG: the rect stays (0,0,0,0) even with
+/// a focused field and an enabled text input, with or without the
+/// compositor's `done` ack), so the GUI measures the caret from the
+/// page instead and offers that rect to the host IME. Returns
+/// `{x, y, w, h, vw, vh}` (viewport size for the CSS-px ->
+/// surface-px scale) or null when no text field is focused.
+/// `<input>`/`<textarea>`: canvas text measurement up to
+/// selectionStart (multi-line via the last line);
+/// contenteditable: the selection range rect (exact).
+pub(crate) const CARET_RECT_JS: &str = r#"return (() => {
+  const el = document.activeElement;
+  if (!el) return null;
+  if (el.isContentEditable) {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return null;
+    const r = sel.getRangeAt(0).getBoundingClientRect();
+    if (r.height === 0) return null;
+    return {x: r.left, y: r.top, w: Math.max(1, r.width), h: r.height, vw: window.innerWidth, vh: window.innerHeight};
+  }
+  const tag = el.tagName;
+  if (tag !== 'INPUT' && tag !== 'TEXTAREA') return null;
+  if (typeof el.selectionStart !== 'number') return null;
+  const r = el.getBoundingClientRect();
+  if (r.width === 0 || r.height === 0) return null;
+  const cs = getComputedStyle(el);
+  const bl = parseFloat(cs.borderLeftWidth) || 0;
+  const bt = parseFloat(cs.borderTopWidth) || 0;
+  const pl = parseFloat(cs.paddingLeft) || 0;
+  const pt = parseFloat(cs.paddingTop) || 0;
+  const lh = parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) || 16) * 1.2;
+  const before = el.value.slice(0, el.selectionStart);
+  const lines = before.split('\n');
+  const lineIdx = lines.length - 1;
+  let textW = 0;
+  try {
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.font = cs.font;
+    textW = ctx.measureText(lines[lineIdx]).width;
+  } catch (e) { textW = 0; }
+  let x = r.left + bl + pl + textW - (el.scrollLeft || 0);
+  let y = r.top + bt + pt + lineIdx * lh - (el.scrollTop || 0);
+  x = Math.min(Math.max(x, r.left), r.right - 2);
+  y = Math.min(Math.max(y, r.top), r.bottom - lh);
+  return {x: x, y: y, w: 2, h: lh, vw: window.innerWidth, vh: window.innerHeight};
+})()"#;
+
 /// The video-state script with a synchronous action run on the main
 /// video first (e.g. `v.pause();`). String substitution, not
 /// format! (the JS braces would need escaping in a format string).
@@ -1173,6 +1222,36 @@ impl ChromeBackend {
                 cmd_tx
                     .send(ChromeCmd::Eval {
                         script: VIDEO_STATE_JS.to_string(),
+                        reply: reply_tx,
+                    })
+                    .context("chrome driver thread is gone")?;
+                reply_rx
+                    .recv_timeout(Duration::from_secs(15))
+                    .context("chrome eval timed out")?
+            })();
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Fire-and-forget caret-rect read for the host IME (see
+    /// CARET_RECT_JS): the blocking eval runs on a spawned thread
+    /// (the driver thread may be busy, and the UI thread must never
+    /// block on it) and the result arrives on the returned channel.
+    /// Same mechanism as `video_state_async`. The GUI polls it
+    /// while a text input is active and offers the rect to the host
+    /// IME when Chrome itself sent no cursor rectangle.
+    pub fn caret_rect_async(
+        &self,
+    ) -> std::sync::mpsc::Receiver<Result<Value>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cmd_tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Result<Value>>();
+            let res: Result<Value> = (|| -> Result<Value> {
+                cmd_tx
+                    .send(ChromeCmd::Eval {
+                        script: CARET_RECT_JS.to_string(),
                         reply: reply_tx,
                     })
                     .context("chrome driver thread is gone")?;
