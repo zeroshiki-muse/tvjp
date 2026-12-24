@@ -1484,7 +1484,7 @@ chromedriver、未知 id / 1seg id の拒否を確認する。`--play <id>` を
   `_cli.py`、`libtvjp.so`)。旧 `python/tvjp.py` は
   `src/tvjp/__init__.py` へ移設し、旧パスは削除した。`check_api.py`
   は `python/` 直下のまま。
-- wheel: `tvjp-0.7.0.dev0-py3-none-linux_x86_64.whl` (4,954,890 bytes、
+- wheel: `tvjp-0.7.0.dev0-py3-none-linux_x86_64.whl` (4,954,914 bytes、
   sha256 `4883c355cb990defeca1722adef9f14a28a7dbd75ede32351b6b1e6158df56e6`)。
   `libtvjp.so` は libpython をリンクしない (`nm -D` で `tvjp_*`
   13 シンボルを確認)。
