@@ -21,7 +21,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tvjp"
-version = "0.7.0.dev0"
+version = "0.7.1"
 description = "TV viewer for Japanese programs (1seg + web channels) — Python API"
 readme = "README.md"
 license = {text = "GPL-3.0-or-later AND CC0-1.0"}
