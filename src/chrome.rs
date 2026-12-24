@@ -886,41 +886,74 @@ pub(crate) const VIDEO_STATE_JS: &str = r#"return (() => {
 /// `<input>`/`<textarea>`: canvas text measurement up to
 /// selectionStart (multi-line via the last line);
 /// contenteditable: the selection range rect (exact).
+/// During composition the caret sits at the end of the preedit
+/// text, so the measured rect would be the conversion range's
+/// right edge; the script instead records the caret position at
+/// `compositionstart` (before the preedit text exists) and returns
+/// that while composing, so the candidate window sits at the
+/// conversion range's left edge.
 pub(crate) const CARET_RECT_JS: &str = r#"return (() => {
+  // One-time install of composition listeners (idempotent): they
+  // record the caret position at compositionstart, before the
+  // preedit text exists, and clear it at compositionend.
+  if (!window.__tvjpIme) {
+    const measure = (el) => {
+      if (!el) return null;
+      if (el.isContentEditable) {
+        const sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0) return null;
+        const r = sel.getRangeAt(0).getBoundingClientRect();
+        if (r.height === 0) return null;
+        return {x: r.left, y: r.top, w: Math.max(1, r.width), h: r.height};
+      }
+      const tag = el.tagName;
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA') return null;
+      if (typeof el.selectionStart !== 'number') return null;
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return null;
+      const cs = getComputedStyle(el);
+      const bl = parseFloat(cs.borderLeftWidth) || 0;
+      const bt = parseFloat(cs.borderTopWidth) || 0;
+      const pl = parseFloat(cs.paddingLeft) || 0;
+      const pt = parseFloat(cs.paddingTop) || 0;
+      const lh = parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) || 16) * 1.2;
+      const before = el.value.slice(0, el.selectionStart);
+      const lines = before.split('\n');
+      const lineIdx = lines.length - 1;
+      let textW = 0;
+      try {
+        const ctx = document.createElement('canvas').getContext('2d');
+        ctx.font = cs.font;
+        textW = ctx.measureText(lines[lineIdx]).width;
+      } catch (e) { textW = 0; }
+      let x = r.left + bl + pl + textW - (el.scrollLeft || 0);
+      let y = r.top + bt + pt + lineIdx * lh - (el.scrollTop || 0);
+      x = Math.min(Math.max(x, r.left), r.right - 2);
+      y = Math.min(Math.max(y, r.top), r.bottom - lh);
+      return {x: x, y: y, w: 2, h: lh};
+    };
+    const st = window.__tvjpIme = {composing: false, startRect: null, measure: measure};
+    document.addEventListener('compositionstart', (e) => {
+      st.composing = true;
+      const m = measure(e.target);
+      st.startRect = m ? {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight} : null;
+    }, true);
+    document.addEventListener('compositionend', () => {
+      st.composing = false;
+      st.startRect = null;
+    }, true);
+  }
+  const st = window.__tvjpIme;
   const el = document.activeElement;
   if (!el) return null;
-  if (el.isContentEditable) {
-    const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0) return null;
-    const r = sel.getRangeAt(0).getBoundingClientRect();
-    if (r.height === 0) return null;
-    return {x: r.left, y: r.top, w: Math.max(1, r.width), h: r.height, vw: window.innerWidth, vh: window.innerHeight};
-  }
-  const tag = el.tagName;
-  if (tag !== 'INPUT' && tag !== 'TEXTAREA') return null;
-  if (typeof el.selectionStart !== 'number') return null;
-  const r = el.getBoundingClientRect();
-  if (r.width === 0 || r.height === 0) return null;
-  const cs = getComputedStyle(el);
-  const bl = parseFloat(cs.borderLeftWidth) || 0;
-  const bt = parseFloat(cs.borderTopWidth) || 0;
-  const pl = parseFloat(cs.paddingLeft) || 0;
-  const pt = parseFloat(cs.paddingTop) || 0;
-  const lh = parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) || 16) * 1.2;
-  const before = el.value.slice(0, el.selectionStart);
-  const lines = before.split('\n');
-  const lineIdx = lines.length - 1;
-  let textW = 0;
-  try {
-    const ctx = document.createElement('canvas').getContext('2d');
-    ctx.font = cs.font;
-    textW = ctx.measureText(lines[lineIdx]).width;
-  } catch (e) { textW = 0; }
-  let x = r.left + bl + pl + textW - (el.scrollLeft || 0);
-  let y = r.top + bt + pt + lineIdx * lh - (el.scrollTop || 0);
-  x = Math.min(Math.max(x, r.left), r.right - 2);
-  y = Math.min(Math.max(y, r.top), r.bottom - lh);
-  return {x: x, y: y, w: 2, h: lh, vw: window.innerWidth, vh: window.innerHeight};
+  // During composition the caret sits at the end of the preedit
+  // text, but the candidate window belongs at the left edge of the
+  // conversion range: the caret position recorded at
+  // compositionstart (before the preedit text existed).
+  if (st.composing && st.startRect) return st.startRect;
+  const m = st.measure(el);
+  if (!m) return null;
+  return {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight};
 })()"#;
 
 /// The video-state script with a synchronous action run on the main

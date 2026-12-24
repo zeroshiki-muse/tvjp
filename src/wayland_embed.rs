@@ -3418,6 +3418,26 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
         if val3.as_str() != Some("pasted-123か") {
             failures.push(format!("preedit gave {val3:?}, want \"pasted-123か\""));
         }
+        // During composition, where does the caret sit? The
+        // candidate window belongs at the left edge of the
+        // conversion range (the caret position before the preedit
+        // text was typed), not at the caret's current position.
+        // Log the DOM composition state and the measured rect.
+        let comp = probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); return {v: el.value, s: el.selectionStart, e: el.selectionEnd};",
+        )
+        .await;
+        eprintln!("PROBE [input] during preedit: {comp:?}");
+        let caret_pre = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let px = caret_pre.get("x").and_then(|v| v.as_f64());
+        eprintln!("PROBE [input] JS caret rect during preedit={caret_pre:?} (want x 195..215, the preedit start)");
+        match px {
+            Some(x) if (195.0..215.0).contains(&x) => {}
+            _ => failures.push(format!(
+                "JS caret rect during preedit is {caret_pre:?}, want x 195..215 (preedit start)"
+            )),
+        }
         server.ime_commit("あ".to_string());
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut val4 = String::new();
@@ -3434,6 +3454,19 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
         eprintln!("PROBE [input] value after IME commit: {last_seen4:?} (want \"pasted-123あ\")");
         if val4 != "pasted-123あ" {
             failures.push(format!("IME commit gave {last_seen4:?}, want \"pasted-123あ\""));
+        }
+        // After the commit the composition has ended, so the caret
+        // rect must be the normal one again (the end of
+        // "pasted-123あ", x ~224) — the recorded composition-start
+        // rect must not stick around.
+        let caret_post = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let qx = caret_post.get("x").and_then(|v| v.as_f64());
+        eprintln!("PROBE [input] JS caret rect after commit={caret_post:?} (want x 210..240)");
+        match qx {
+            Some(x) if (210.0..240.0).contains(&x) => {}
+            _ => failures.push(format!(
+                "JS caret rect after commit is {caret_post:?}, want x 210..240"
+            )),
         }
 
         let _ = driver.quit().await;
