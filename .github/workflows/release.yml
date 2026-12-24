@@ -20,8 +20,7 @@
 # this workflow (Kimura's job).
 #
 # The 1seg regression test is NOT run here (the recorded TS fixture is
-# not committed); DRM light tests and weston GUI tests stay manual on
-# ubuntu-sub.
+# not committed); DRM light tests and weston GUI tests stay manual
 name: Release
 
 on:

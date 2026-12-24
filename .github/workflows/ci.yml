@@ -3,8 +3,7 @@
 # Runs on main pushes and pull requests. GitHub-hosted runners only
 # (no secrets involved, so PRs from forks are safe).
 # The 1seg regression test is NOT run here (the recorded TS fixture is
-# not committed); DRM light tests and weston GUI tests stay manual on
-# ubuntu-sub.
+# not committed); DRM light tests and weston GUI tests stay manual
 name: CI
 
 on:
