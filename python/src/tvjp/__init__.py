@@ -232,8 +232,10 @@ class Session:
 
     def video(self):
         """Main <video> state: exists, paused, muted, volume,
-        current_time, duration, ready_state, width, height.
-        ``exists`` is False while the player is still mounting."""
+        current_time, duration, ready_state, width, height,
+        loading. ``exists`` is False while the player is still
+        mounting; ``loading`` is True until playback is confirmed
+        (no video yet, or paused at time 0 with ready_state < 3)."""
         if self._closed:
             raise TvjpError("session is closed")
         value = self._lib._call(self._lib._lib.tvjp_play_video, self._handle)

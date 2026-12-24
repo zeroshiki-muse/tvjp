@@ -193,6 +193,16 @@ def main():
             check("video() state",
                   isinstance(video, dict) and video.get("exists") is True,
                   json.dumps(video, ensure_ascii=False))
+            # Loading flag (b3 item 3): poll until playback is
+            # confirmed (loading False), then assert it.
+            for _ in range(30):
+                video = session.video()
+                if video.get("loading") is False:
+                    break
+                time.sleep(1)
+            check("video() loading",
+                  video.get("loading") is False,
+                  json.dumps(video, ensure_ascii=False))
             paused = session.pause()
             check("pause paused", paused.get("paused") is True,
                   json.dumps(paused, ensure_ascii=False))
