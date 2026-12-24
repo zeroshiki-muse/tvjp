@@ -423,7 +423,7 @@ Rチャンネル TV の注意: `div.chakra-skeleton > img` の alt 属性は
 
 内部処理は `ViewerApp` のメソッド (`src/app.rs`): `stop_playback` /
 `resume_playback` / `is_playing`。停止したチャンネルは `last_played`
-に覚えておき、再開はそこから再開する (後のメディアキー項目もこの
+に覚えておき、再開はそこから再開する (メディアキー項目もこの
 メソッドを使う)。
 
 - ワンセグ / ファイル: 受信・再生を止める (ライブ放送は一時停止
@@ -442,6 +442,50 @@ Rチャンネル TV の注意: `div.chakra-skeleton > img` の alt 属性は
 (受信・再生の停止に加え、現在のチャンネル表示を消し、Chrome / Servo
 を閉じる)。`stop_playback` はユーザー操作の停止専用で、切替経路からは
 呼ばない。
+
+## メディアキー (MPRIS)
+
+Wayland (GNOME) 環境では X11 のグローバルキーフックが使えないため、
+メディアキーは MPRIS (D-Bus の `org.mpris.MediaPlayer2`) で受ける。
+tvjp は `org.mpris.MediaPlayer2.tvjp` という名前で
+`/org/mpris/MediaPlayer2` に `org.mpris.MediaPlayer2` /
+`org.mpris.MediaPlayer2.Player` を出す。キーボードのメディアキーや
+GNOME のメディアコントロール、`playerctl` / `dbus-send` から操作できる。
+ワンセグ・Web チャンネルのどちらにも効く。
+
+| メディアキー | MPRIS メソッド | 呼び出す `ViewerApp` メソッド |
+|---|---|---|
+| ■ (Stop) | `Stop` / `Pause` | `stop_playback` |
+| ▶ (Play) | `Play` | `resume_playback` |
+| ▶/■ トグル | `PlayPause` | `is_playing` により `stop_playback` / `resume_playback` |
+| ▶▶\| (Next) | `Next` | `play_next_channel` |
+| \|◀◀ (Previous) | `Previous` | `play_prev_channel` |
+
+実装は `src/mpris.rs` (zbus 5、`tokio` feature)。停止・再生・チャンネル
+切替のロジックは複製せず、上のメソッドを呼ぶだけである。D-Bus の処理は
+専用スレッド (独自の tokio current-thread ランタイム) で行い、eframe の
+メインスレッドをブロックしない。コマンドは `std::sync::mpsc` で GUI へ
+渡し、`ViewerApp::logic()` の先頭で取り出して
+`handle_mpris_command()` が振り分ける。コマンド到着時は D-Bus スレッド
+から `egui::Context::request_repaint()` を呼ぶため、GUI がアイドル状態
+(再描画の予定なし) でも次のフレームで処理される。`Quit` はビューポート
+を閉じる (通常の終了と同じで、`Drop` が走り、tvjp が開いた Chrome が
+終了する)。`Raise` は no-op (`CanRaise` は false)。
+
+`PlaybackStatus` / `Metadata` はアプリの現在の状態を反映する。GUI が
+毎フレーム `MprisState` (再生中か・表示タイトル・トラック ID) を共有
+状態へ書き込み、D-Bus スレッドが 200ms ごとに変化を見て
+`PropertiesChanged` を出す。`PlaybackStatus` は再生中 `Playing`、
+停止中 (再開できるチャンネルを覚えている) `Paused`、何も再生したことが
+ないとき `Stopped`。`Metadata` は `mpris:trackid`
+(`/org/mpris/MediaPlayer2/tvjp/<1seg|web|file>/<id>`、D-Bus のオブジェクト
+パスに使えない文字は `_` に置換) と `xesam:title` (`"ch27 NHK G"` のような
+`id 名前`)。ライブ放送のため `mpris:length` は出さず、`Position` は 0、
+`CanSeek` は false、`Seek` / `SetPosition` / `OpenUri` は受けて無視する。
+`Volume` は常に 1.0 を返し、設定は無視する (音量 UI 自体は項目5で実装済みだが、MPRIS の `Volume` とはまだ結び付いていない。残課題)。
+
+セッションバスが無い環境 (ヘッドレス実行など) では警告ログを出して
+メディアキー無しで起動する (GUI の他の機能はそのまま動く)。
 
 ## 音声モード
 
@@ -1624,13 +1668,14 @@ channels.toml の順)。再生中のチャンネルが無い場合は、選択�
   未知の id は `None`。
 
 **アプリ側** (`src/app.rs`): `ViewerApp::play_next_channel()` /
-`play_prev_channel()` を追加した (後のメディアキー
-▶▶| / |◀◀ のワーカーがこの名前で呼ぶ)。再生中のチャンネル
+`play_prev_channel()` を追加した (メディアキー ▶▶| / |◀◀ が
+この名前で呼ぶ)。再生中のチャンネル
 のジャンルで `neighbour_channel` を引き、1seg なら
 `start_channel`、Web なら `start_web_channel` で切り替える
 (既存の切替経路と同じで、1seg/Web 間の移動もそのまま動く)。
 再生中でなければ選択中のジャンルの先頭 / 末尾へ行く。
-GUI への結び付け (ボタン・メディアキー) はまだ無い (後の項目)。
+メディアキーへの結び付けは「メディアキー (MPRIS)」の節の通り
+済んでいる。次/前チャンネルの GUI ボタンはまだ無い (後の項目)。
 
 **FFI** (`src/ffi.rs`):
 

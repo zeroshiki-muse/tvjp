@@ -187,6 +187,12 @@ pub struct ViewerApp {
     /// Last channel started (see `LastPlayed`).
     last_played: Option<LastPlayed>,
     file_mode: Option<String>,
+    /// MPRIS media-key service (see `src/mpris.rs`): the command
+    /// channel + shared state. Started lazily on the first
+    /// `logic()` frame, when an `egui::Context` is available.
+    mpris: Option<crate::mpris::MprisHandle>,
+    /// Whether the MPRIS start was attempted (once only).
+    mpris_started: bool,
 }
 
 impl ViewerApp {
@@ -317,6 +323,8 @@ impl ViewerApp {
             playing: false,
             last_played: None,
             file_mode: file_mode.clone(),
+            mpris: None,
+            mpris_started: false,
         };
         match AudioOutput::start() {
             Ok((audio, tx)) => {
@@ -462,6 +470,69 @@ impl ViewerApp {
                 let w = w.clone();
                 self.start_web_channel(&w);
             }
+        }
+    }
+
+    /// Handle one media-key command from the MPRIS service (see
+    /// `src/mpris.rs`). The mapping reuses the status-bar / API
+    /// methods — no playback or channel-switch logic is duplicated
+    /// here: ■ is `stop_playback`, ▶ is `resume_playback`, ▶▶| /
+    /// |◀◀ are `play_next_channel` / `play_prev_channel`, and
+    /// `PlayPause` toggles by `is_playing`.
+    fn handle_mpris_command(
+        &mut self,
+        cmd: crate::mpris::MprisCommand,
+        ctx: &egui::Context,
+    ) {
+        use crate::mpris::MprisCommand;
+        log::info!("mpris command: {cmd:?}");
+        match cmd {
+            MprisCommand::Play => self.resume_playback(),
+            MprisCommand::Pause | MprisCommand::Stop => self.stop_playback(),
+            MprisCommand::PlayPause => {
+                if self.is_playing() {
+                    self.stop_playback();
+                } else {
+                    self.resume_playback();
+                }
+            }
+            MprisCommand::Next => self.play_next_channel(),
+            MprisCommand::Previous => self.play_prev_channel(),
+            MprisCommand::Quit => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// The track the MPRIS `Metadata` reports: the channel now
+    /// playing, else the last played one (stopped, resumable), else
+    /// no track. Returns (track object path, display title).
+    fn current_mpris_track(&self) -> (String, String) {
+        use crate::mpris::{track_object_path, NO_TRACK_ID};
+        if let Some(ch) = &self.current {
+            (
+                track_object_path("1seg", &ch.id),
+                format!("{} {}", ch.id, ch.name),
+            )
+        } else if let Some(w) = &self.current_web {
+            (
+                track_object_path("web", &w.id),
+                format!("{} {}", w.id, w.name),
+            )
+        } else if let Some(last) = &self.last_played {
+            match last {
+                LastPlayed::Seg(ch) => (
+                    track_object_path("1seg", &ch.id),
+                    format!("{} {}", ch.id, ch.name),
+                ),
+                LastPlayed::Web(w) => (
+                    track_object_path("web", &w.id),
+                    format!("{} {}", w.id, w.name),
+                ),
+                LastPlayed::File(path) => (track_object_path("file", "file"), path.clone()),
+            }
+        } else {
+            (NO_TRACK_ID.to_string(), String::new())
         }
     }
 
@@ -1945,6 +2016,28 @@ impl eframe::App for ViewerApp {
         // orphaned. (SIGKILL cannot be caught.)
         if crate::shutdown_requested() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // MPRIS media keys (see `src/mpris.rs`): start the service
+        // once (it needs an `egui::Context` to request repaints),
+        // drain queued commands, and publish the current state for
+        // the PlaybackStatus / Metadata properties.
+        if !self.mpris_started {
+            self.mpris_started = true;
+            self.mpris = crate::mpris::start_mpris(ctx.clone());
+        }
+        // Drain first (ending the borrow) so the handlers below
+        // can take `&mut self`.
+        let mpris_cmds = self
+            .mpris
+            .as_ref()
+            .map(|m| m.drain_commands())
+            .unwrap_or_default();
+        for cmd in mpris_cmds {
+            self.handle_mpris_command(cmd, ctx);
+        }
+        if let Some(mpris) = &self.mpris {
+            let (track_id, title) = self.current_mpris_track();
+            mpris.update_state(self.playing, &title, &track_id);
         }
         // Diagnostic: track repaint cadence and playback progress.
         let now = Instant::now();

@@ -66,6 +66,10 @@ libc = "0.2"
 # dlopen for the 1seg player library (see player_lib.rs).
 libloading = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+# MPRIS media keys (D-Bus org.mpris.MediaPlayer2, see src/mpris.rs).
+# tokio feature: the service runs on its own tokio current-thread
+# runtime on a dedicated thread; the blocking-api default stays on.
+zbus = { version = "5", features = ["tokio"] }
 # Embedded Wayland server (feature `wayland` only).
 wayland-server = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", features = ["server"], optional = true }
