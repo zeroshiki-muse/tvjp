@@ -1,7 +1,8 @@
 # tvjp — Python API (pip wheel)
 
-`tvjp` の Python API。共有ライブラリ `libtvjp.so` を ctypes で呼ぶ
-純 Python のラッパーです。
+tvjp は、ワンセグ放送とインターネットTV・ライブ配信を同じ画面で見るためのアプリです。RTL-SDR + gr-isdbt-jp (rx1seg) で受信したワンセグ放送をリアルタイムで表示し、Rチャンネル、TVer ライブ、ABEMA、YouTube Live、NHK ONE (NHK G / NHK E)、TBS FREE、ニコニコ生放送、Twitch などの Web チャンネルも同じ画面で見られます。GUIアプリ本体は deb パッケージで配布しています（[GitHubのリリースページ](https://github.com/zeroshiki-muse/tvjp/releases)から入手できます）。
+
+このパッケージは tvjp の Python API です。共有ライブラリ `libtvjp.so` を ctypes で呼ぶ純 Python のラッパーで、アプリ本体のエンジン（チャンネル取得、再生、診断）を Python から操作できます。GUIアプリ本体がなくても、Python API だけでチャンネル取得やヘッドレス再生ができます。
 
 ```sh
 pip install tvjp

@@ -6,6 +6,10 @@
 #
 """Python API for tvjp (items 3 and 4).
 
+tvjp is an app for watching 1seg terrestrial broadcasts and
+internet TV / live streams (ABEMA, TVer Live, NHK ONE, ...) in
+one window. This package is its Python API.
+
 Thin ctypes wrapper around the shared library ``libtvjp.so`` (the
 ``cdylib`` build of the tvjp crate; see SPEC.md). No compiled
 extension, no Python headers: any CPython 3.x with ctypes works.
@@ -22,7 +26,7 @@ The library is found in this order:
 
 ``__version__`` is the wheel (package) version. The library itself
 reports the Rust crate version through ``Tvjp().version()``; the two
-can differ (the wheel is a development snapshot, see SPEC.md).
+can differ.
 
 Example:
     from tvjp import Tvjp
