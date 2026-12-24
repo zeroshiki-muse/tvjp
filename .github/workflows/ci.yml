@@ -1,0 +1,50 @@
+# tvjp CI workflow (GitHub Actions)
+#
+# Runs on main pushes and pull requests. GitHub-hosted runners only
+# (no secrets involved, so PRs from forks are safe).
+# The 1seg regression test is NOT run here (the recorded TS fixture is
+# not committed); DRM light tests and weston GUI tests stay manual on
+# ubuntu-sub.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (cargo test, check_api.py)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang dpkg-dev \
+            libasound2-dev libavcodec-dev libavformat-dev libavutil-dev \
+            libavdevice-dev libswscale-dev libswresample-dev \
+            libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev \
+            libssl-dev libudev-dev python3 python3-pip
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+      - name: cargo test (default features)
+        run: cargo test --workspace --release
+      - name: cargo test (no default features)
+        run: cargo test --workspace --release --no-default-features
+      - name: Python API check (headless, no --play)
+        run: |
+          cd python
+          TVJP_LIB_PATH=../target/release/libtvjp.so python3 check_api.py

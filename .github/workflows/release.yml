@@ -1,0 +1,251 @@
+# tvjp release workflow (GitHub Actions)
+#
+# Triggers:
+# - Tag push `v*`: builds the deb + manylinux wheel and creates a GitHub
+#   Release. The tag must match the version in Cargo.toml.
+# - workflow_dispatch: dry_run=true builds only (no release, no PyPI);
+#   publish_pypi=true publishes the wheel to PyPI (manual runs only).
+#
+# Runners: ubuntu-26.04 (GitHub-hosted). The deb is built directly on
+# 26.04 so it links the same FFmpeg 8 (.so.62) as the current artifacts.
+# 24.04 support is deferred: to add it, matrix the test/build-deb jobs
+# over runs-on and make build-deb.sh's Suggests OS-aware (FFmpeg 6 uses
+# .so.60, libavformat60 etc.); the wheel is OS-independent (manylinux)
+# and needs no change. The release job must then collect one deb
+# artifact per OS (distinct artifact names).
+#
+# PyPI: publishing is gated by the repository variable PUBLISH_PYPI=true
+# (tag pushes) or the publish_pypi dispatch input. The PyPI trusted
+# publisher, the `pypi` Environment and the variable are set up outside
+# this workflow (Kimura's job).
+#
+# The 1seg regression test is NOT run here (the recorded TS fixture is
+# not committed); DRM light tests and weston GUI tests stay manual on
+# ubuntu-sub.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: 'Also publish the wheel to PyPI (requires PyPI trusted publisher setup)'
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Build only; do not create the GitHub Release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (cargo test, check_api.py)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang dpkg-dev \
+            libasound2-dev libavcodec-dev libavformat-dev libavutil-dev \
+            libavdevice-dev libswscale-dev libswresample-dev \
+            libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev \
+            libssl-dev libudev-dev python3 python3-pip
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+      - name: cargo test (default features)
+        run: cargo test --workspace --release
+      - name: cargo test (no default features)
+        run: cargo test --workspace --release --no-default-features
+      - name: Python API check (headless, no --play)
+        run: |
+          cd python
+          TVJP_LIB_PATH=../target/release/libtvjp.so python3 check_api.py
+
+  build-deb:
+    name: Build deb (Ubuntu 26.04)
+    needs: test
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          test "v$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')" = "${GITHUB_REF_NAME}" \
+            || { echo "error: tag ${GITHUB_REF_NAME} does not match Cargo.toml version"; exit 1; }
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang dpkg-dev \
+            libasound2-dev libavcodec-dev libavformat-dev libavutil-dev \
+            libavdevice-dev libswscale-dev libswresample-dev \
+            libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev \
+            libssl-dev libudev-dev python3 python3-pip
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Build the deb
+        run: ./scripts/build-deb.sh --out deb
+      - name: Verify the deb
+        run: |
+          set -euo pipefail
+          ls -la deb/
+          MAIN_DEB=$(ls deb/tvjp_[0-9]*_amd64.deb)
+          test -f deb/tvjp-debug_*.deb
+          echo "--- control (main deb) ---"
+          dpkg-deb -I "$MAIN_DEB"
+          echo "--- contents: libs present, no chromedriver ---"
+          dpkg-deb -c "$MAIN_DEB" | grep -E 'libtvjp\.so|libtvjp_oneseg\.so'
+          if dpkg-deb -c "$MAIN_DEB" | grep -qi chromedriver; then
+            echo "error: chromedriver must not be bundled" >&2; exit 1
+          fi
+          echo "--- extracted-tree diagnostics ---"
+          rm -rf /tmp/deb-check && mkdir -p /tmp/deb-check
+          dpkg-deb -x "$MAIN_DEB" /tmp/deb-check
+          /tmp/deb-check/usr/bin/tvjp --diagnostics > /tmp/deb-diag.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open("/tmp/deb-diag.json"))
+          ver = open("Cargo.toml").read().split('version = "')[1].split('"')[0]
+          assert d["build"]["version"] == ver, d["build"]
+          assert d["backends"]["wayland"] is True, d["backends"]
+          assert d["backends"]["ffmpeg_player_lib"] is True, d["backends"]
+          assert d["channels"]["total_1seg"] == 9, d["channels"]
+          assert d["channels"]["total_web"] == 141, d["channels"]
+          assert d["paths"]["player_lib"].endswith("libtvjp_oneseg.so"), d["paths"]
+          print("diagnostics OK:", ver, "wayland=true, 1seg 9ch / Web 141ch")
+          PY
+          echo "--- FFmpeg SONAME (expect .so.62 = FFmpeg 8) ---"
+          ldd /tmp/deb-check/usr/lib/tvjp/libtvjp_oneseg.so | grep -E 'libavformat\.so\.62|libavcodec\.so\.62'
+      - name: Upload deb artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: deb/*.deb
+          if-no-files-found: error
+
+  build-wheel:
+    name: Build wheel (manylinux_2_28)
+    needs: test
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set wheel version from the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          sed -i -E "s/^version = \".*\"/version = \"${GITHUB_REF_NAME#v}\"/" python/pyproject.toml
+          grep -m1 '^version' python/pyproject.toml
+      - name: Build manylinux wheel
+        # NOTE: this action is archived upstream (in favour of
+        # PyPA/cibuildwheel), but the v0.7.1-manylinux_2_28_x86_64 tag
+        # exists and does exactly what is needed here (manylinux
+        # container + auditwheel repair). If it ever breaks, switch to
+        # the docker-run manylinux_2_28 + auditwheel approach.
+        uses: RalfG/python-wheels-manylinux-build@v0.7.1-manylinux_2_28_x86_64
+        with:
+          python-versions: 'cp311-cp311'
+          system-packages: 'libxkbcommon-devel'
+          pre-build-command: 'curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 && export PATH="$HOME/.cargo/bin:$PATH" && export RUSTFLAGS="--remap-path-prefix=$HOME=/build" && export CFLAGS="-ffile-prefix-map=$HOME=/build -fdebug-prefix-map=$HOME=/build" && export CXXFLAGS="$CFLAGS" && (cd "$GITHUB_WORKSPACE" && cargo build -p tvjp --release --locked)'
+          package-path: 'python'
+          pip-wheel-args: '-w ./dist --no-deps --no-build-isolation'
+      - name: Verify the wheel (auditwheel show)
+        run: |
+          set -euo pipefail
+          ls -la python/dist/
+          WHEEL=$(ls python/dist/*manylinux*.whl)
+          echo "wheel: $WHEEL"
+          python3 - "$WHEEL" <<'PY'
+          import sys
+          import zipfile
+          z = zipfile.ZipFile(sys.argv[1])
+          assert any("libtvjp.so" in n for n in z.namelist()), z.namelist()
+          print("libtvjp.so present in wheel")
+          PY
+          docker run --rm -v "$PWD/python/dist:/dist:ro" quay.io/pypa/manylinux_2_28_x86_64 auditwheel show "/dist/$(basename "$WHEEL")"
+      - name: Upload wheel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel
+          path: python/dist/*manylinux*.whl
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: [test, build-deb, build-wheel]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+          path: dist/deb
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: dist/wheel
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum deb/*.deb wheel/*.whl > SHA256SUMS
+          cat SHA256SUMS
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          tag = os.environ["TAG_NAME"].lstrip("v")
+          text = open("CHANGELOG.md").read()
+          m = re.search(rf"^## {re.escape(tag)}\b(.*?)(?=^## |\Z)", text, re.M | re.S)
+          open("release-notes.md", "w").write(m.group(1).strip() if m else f"tvjp {tag}")
+          PY
+      - name: Create the release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            dist/deb/*.deb
+            dist/wheel/*.whl
+            dist/SHA256SUMS
+          body_path: release-notes.md
+          draft: false
+
+  publish-pypi:
+    name: Publish wheel to PyPI
+    needs: [build-wheel, release]
+    # Tag push: enabled by the repository variable PUBLISH_PYPI=true.
+    # Manual dispatch: enabled by the publish_pypi input. The release job
+    # only runs for tag refs, so a dispatch on main with publish_pypi=true
+    # is safely skipped (a needed job was skipped).
+    if: (github.event_name == 'push' && vars.PUBLISH_PYPI == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi)
+    runs-on: ubuntu-26.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/tvjp
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: dist
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
