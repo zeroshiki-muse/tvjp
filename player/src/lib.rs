@@ -15,9 +15,9 @@
 //! audio chunks cross the boundary as raw pointers + lengths; the caller
 //! copies what it needs before the callback returns. The `ctx` pointer
 //! is owned by the caller: `tv_player_start` takes ownership of it and
-//! `tv_player_stop` returns it (null when the decode thread had to be
-//! detached, in which case the caller leaks it rather than risking a
-//! use-after-free).
+//! `tv_player_stop` returns it (null when the decode thread or a
+//! forwarder had to be detached, in which case the caller leaks it
+//! rather than risking a use-after-free).
 //!
 //! Panics never cross the boundary: every exported function and every
 //! callback invocation is wrapped in `catch_unwind`.
@@ -359,8 +359,9 @@ fn tv_player_start_inner(
 }
 
 /// Stop a player. Returns the `ctx` passed to `tv_player_start` so the
-/// caller can free it, or null when the decode thread had to be detached
-/// (then the caller must leak `ctx`: the thread may still use it).
+/// caller can free it, or null when the decode thread or a forwarder had
+/// to be detached (then the caller must leak `ctx`: the detached thread
+/// may still call back into it).
 #[no_mangle]
 pub extern "C" fn tv_player_stop(player: *mut TvPlayer) -> *mut c_void {
     let r = catch_unwind(AssertUnwindSafe(|| tv_player_stop_inner(player)));
@@ -396,15 +397,29 @@ fn tv_player_stop_inner(player: *mut TvPlayer) -> *mut c_void {
     // The decode thread dropped its senders, so the forwarders see the
     // channels disconnect and exit. Join them briefly; detach on
     // timeout (the caller may have stopped draining).
+    //
+    // A detached forwarder may still call back into `ctx`, so on
+    // timeout the ctx must NOT be returned: the caller would free it
+    // while the forwarder is still using it (use-after-free -- the
+    // silent exit on a live 1seg -> Web switch, whose last log line
+    // was exactly this detach warning). Return null instead, like the
+    // decode-detach path above; the caller leaks the ctx.
+    let mut fwd_ok = true;
     if let Some(h) = p.event_fwd.take() {
         if !join_timeout(h, 2) {
             log::warn!("event forwarder did not exit in 2s, detaching");
+            fwd_ok = false;
         }
     }
     if let Some(h) = p.audio_fwd.take() {
         if !join_timeout(h, 2) {
             log::warn!("audio forwarder did not exit in 2s, detaching");
+            fwd_ok = false;
         }
+    }
+    if !fwd_ok {
+        std::mem::forget(p);
+        return std::ptr::null_mut();
     }
     LOGGER.clear(p.ctx);
     p.ctx

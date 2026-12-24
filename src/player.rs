@@ -200,8 +200,9 @@ impl Player {
                     drop(Box::from_raw(ctx as *mut player_lib::CallbacksCtx));
                 }
             }
-            // Null ctx: the decode thread was detached; the ctx is
-            // leaked deliberately (the thread may still call back).
+            // Null ctx: the decode thread or a forwarder was detached;
+            // the ctx is leaked deliberately (the thread may still
+            // call back into it).
         }
     }
 
