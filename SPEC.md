@@ -128,19 +128,19 @@ make uninstall   # PREFIX/DESTDIR を指定した場合は同じものを付け�
 ## deb パッケージ
 
 `scripts/build-deb.sh` でバイナリ deb を組み立てる
-(`tvjp_0.6.0-1_amd64.deb` と `tvjp-debug_0.6.0-1_all.deb` を `deb/` に作る。
+(`tvjp_0.7.0-1_amd64.deb` と `tvjp-debug_0.7.0-1_all.deb` を `deb/` に作る。
 deb ファイルは git 管理外)。PPA 向けのソースパッケージではなく、
 シンプルなバイナリ deb である。Rust の依存関係 (thirtyfour、eframe、
 tokio など) はビルド時に cargo が解決してバイナリに組み込むため、
 deb 化では個別のパッケージ化は不要。PPA をやることになったらそのときに
 ソースパッケージ化する (control ファイルの内容やファイル配置は流用できる)。
 
-- バージョン: Cargo.toml のバージョン (0.6.0) に Debian リビジョン -1
-  を付けたもの (0.6.0-1)。スクリプトが Cargo.toml から読む。
+- バージョン: Cargo.toml のバージョン (0.7.0) に Debian リビジョン -1
+  を付けたもの (0.7.0-1)。スクリプトが Cargo.toml から読む。
   0.2.0 系列では -1 から -4 まで上がった (-2 は chromedriver の同梱、
   -3 は chromedriver のバージョン照合とダウンロードフォールバック、
   -4 は chromedriver がない場合のエラーメッセージ改善)。
-  新しい上流バージョン 0.6.0 ではリビジョンを -1 に戻した。
+  新しい上流バージョン 0.7.0 ではリビジョンを -1 に戻した。
 - ビルド: ビルドマシン上で `cargo build --workspace --release`。
   非対話 SSH では cargo が PATH にないため、スクリプトの先頭で
   `export PATH="$HOME/.cargo/bin:$PATH"` する。バイナリは
@@ -1410,7 +1410,7 @@ Xvfb 下で「クリックが約 22px 下にずれる」とされていた件の
 ```json
 {
   "tool": "tvjp",
-  "build": {"version": "0.6.0", "git_commit": "ceaeb1a",
+  "build": {"version": "0.7.0", "git_commit": "ceaeb1a",
             "features": {"cef": false, "servo": false}},
   "paths": {
     "chrome": "/opt/google/chrome/chrome",
@@ -1647,7 +1647,7 @@ C ABI + ctypes を採用した。理由:
 from tvjp import Tvjp
 
 tv = Tvjp()
-print(tv.version())          # {"version": "0.6.0", ...}
+print(tv.version())          # {"version": "0.7.0", ...}
 ch = tv.channels()           # {"total_1seg": 9, "total_web": 141, ...}
 print(tv.diagnostics())      # --diagnostics と同じ内容
 print(tv.refresh())          # チャンネル更新 (遅い)
@@ -1861,7 +1861,7 @@ prev で元のチャンネルに戻ることを確認する。隣の id はラ�
   `python3 -m pip wheel --no-deps --no-build-isolation -w dist .`
   (`python -m build` はこの環境では使えない)。
 - バージョンは `0.7.0.dev0` (0.6.0 リリース後の開発版として PEP 440
-  の順序が正しい)。ライブラリ自体が報告する 0.6.0 とは別物。
+  の順序が正しい)。ライブラリ自体が報告する 0.7.0 とは別物。
 - 構成 (`python/`): `pyproject.toml`、`setup.py` (ビルド時に
   `target/release/libtvjp.so` をパッケージ内にコピーし、wheel タグを
   `py3-none-linux_x86_64` に固定)、`MANIFEST.in`、wheel 用

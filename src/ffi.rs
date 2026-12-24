@@ -136,7 +136,7 @@ pub extern "C" fn tvjp_last_error() -> *mut c_char {
 }
 
 /// Library version and build info as JSON:
-/// `{"ok": true, "version": "0.6.0", "git_commit": "...",
+/// `{"ok": true, "version": "0.7.0", "git_commit": "...",
 /// "features": {"wayland": true, "cef": false, "servo": false}}`.
 #[no_mangle]
 pub extern "C" fn tvjp_version() -> *mut c_char {

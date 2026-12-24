@@ -12,7 +12,7 @@ pip install tvjp-0.7.0.dev0-py3-none-linux_x86_64.whl
 from tvjp import Tvjp
 
 tv = Tvjp()
-print(tv.version())        # {"version": "0.6.0", ...}
+print(tv.version())        # {"version": "0.7.0", ...}
 print(tv.channels())       # 1seg + Web チャンネル一覧
 print(tv.diagnostics())    # tvjp --diagnostics と同じ内容
 with tv.play("abema-news") as s:
@@ -28,5 +28,5 @@ with tv.play("abema-news") as s:
 
 バージョンについて: wheel は開発版 (`0.7.0.dev0`) です。ライブラリ
 自体が報告するバージョン (`Tvjp().version()`) は Rust クレートの
-バージョン (0.6.0) で、wheel のバージョンとは別物です。詳しくは
+バージョン (0.7.0) で、wheel のバージョンとは別物です。詳しくは
 リポジトリの `SPEC.md` (「pip wheel (項目4)」) を参照してください。

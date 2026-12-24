@@ -54,7 +54,7 @@ sudo make install PREFIX=/usr/local
 deb パッケージで入れる場合:
 
 ```sh
-sudo dpkg -i tvjp_0.6.0-1_amd64.deb
+sudo dpkg -i tvjp_0.7.0-1_amd64.deb
 ```
 
 deb は次を入れます: バイナリ (`/usr/bin/tvjp`、旧名 `tv-viewer` は
