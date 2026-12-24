@@ -66,10 +66,13 @@ build = ["cp311-*"]
 manylinux-x86_64-image = "manylinux_2_28"
 # NOTE: no before-all / before-build for cargo here. cibuildwheel
 # mounts only the python/ project dir inside its build container,
-# so Cargo.toml / src / target are not visible there; cargo runs on
-# the host runner instead (see the "Build libtvjp.so on the host"
-# step in release.yml) and the .so is pre-copied into the package
-# dir. Build isolation installs [build-system] requires
-# (setuptools, wheel), so the metadata-generation-failed failure
-# class (missing setuptools under --no-build-isolation) does not
-# occur here.
+# so Cargo.toml / src / target are not visible there; cargo runs in
+# a manylinux_2_28 container via a docker-run step instead (see the
+# "Build libtvjp.so in the manylinux_2_28 container" step in
+# release.yml) and the .so is pre-copied into the package dir. The
+# container build is required, not just convenient: a .so built on
+# the host runner (ubuntu-26.04, glibc 2.43) carries too-recent
+# versioned symbols for auditwheel repair to manylinux_2_28.
+# Build isolation installs [build-system] requires (setuptools,
+# wheel), so the metadata-generation-failed failure class (missing
+# setuptools under --no-build-isolation) does not occur here.
