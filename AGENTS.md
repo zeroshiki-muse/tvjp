@@ -25,7 +25,7 @@
   など) は変わるため、更新時は `channels.toml` の現状と照合して直す。
 - `CHANGELOG.md` は新しい順に節を追加するだけ。過去の節の文言・数値は
   書き換えない。誤りが見つかった場合は新しい節で訂正する。
-- 表記は「ワンセグ」を使う (技術名 `rx1seg` / `libtv_player.so` などは除く)。
+- 表記は「ワンセグ」を使う (技術名 `rx1seg` / `libtvjp_oneseg.so` などは除く)。
 
 ## プロジェクト概要
 
@@ -33,7 +33,7 @@
   の日本のテレビ視聴アプリ。ワンセグ (地デジ) と Web チャンネル (TVer /
   ABEMA / NHK ONE / Rチャンネル / YouTube Live など) を 1 つのウィンドウで見る。
 - ワークスペース構成: ルートが `tvjp` パッケージ、メンバーの `player/`
-  が `tv-player` (cdylib `libtv_player.so`)。素の `cargo build` は tvjp
+  が `tv-player` (cdylib `libtvjp_oneseg.so`)。素の `cargo build` は tvjp
   だけをビルドし、`.so` はビルドされない。Makefile の build は
   `cargo build --workspace --release`。
 - 共有ライブラリ `libtvjp.so` (項目3): `src/lib.rs` がライブラリクレート
@@ -41,10 +41,10 @@
   `Cargo.toml` の `[lib]` は `crate-type = ["rlib", "cdylib"]` で、
   バイナリは rlib を静的にリンクする (自己完結。`libtvjp.so` は実行時に
   不要)。`.so` は C ABI (`src/ffi.rs` の `tvjp_*`) と Python API
-  (`python/src/tvjp/__init__.py`、ctypes) 用。`libtv_player.so` (1seg 復号専用) とは
+  (`python/src/tvjp/__init__.py`、ctypes) 用。`libtvjp_oneseg.so` (1seg 復号専用) とは
   別物。`make install` / deb は両方の `.so` を `$(PREFIX)/lib/tvjp/`
   に入れる。
-- ワンセグ再生部は動的に読み込む `libtv_player.so` (FFmpeg 依存の TS 分離・
+- ワンセグ再生部は動的に読み込む `libtvjp_oneseg.so` (FFmpeg 依存の TS 分離・
   H.264/AAC 復号など) に分離されている。メインバイナリは libav* を直接
   リンクしない。FFmpeg / `rx1seg` がなくてもアプリは起動し、Web チャンネル
   は視聴できる。

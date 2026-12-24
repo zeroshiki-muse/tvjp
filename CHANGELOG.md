@@ -1,5 +1,13 @@
 # CHANGELOG — TVJP 開発の経緯
 
+## 1seg 再生ライブラリのリネーム libtv_player.so → libtvjp_oneseg.so (2026-12-24)
+
+- 2026-12-24 の指示の項目4を実装した。1seg 復号用 cdylib のファイル名を `libtv_player.so` から `libtvjp_oneseg.so` に改名した。
+- 変更範囲: `player/Cargo.toml` の `[lib]` に `name = "tvjp_oneseg"` を追加 (クレート名 `tv-player` は変更なし)。`src/player_lib.rs` の `LIB_FILE_NAME` と探索順・テスト。`Makefile` のインストール/アンインストール規則。`scripts/build-deb.sh` (ステージング先・個人パス検査の除外)。`src/player.rs` / `Cargo.toml` / `README.md` / `AGENTS.md` / `SPEC.md` の参照。C ABI シンボル (`tv_player_*`、ABI バージョン 1) と環境変数 `TVJP_PLAYER_LIB` は変更なし。`libtvjp.so` (項目3) には触れていない。`src/ffi.rs` / `python/` には触れていない。
+- 古い `.so` の扱い: `make install` は `$(LIBDIR)` に残る旧名 `libtv_player.so` を除去してから新名をインストールする (`uninstall` も両名を除去)。deb のアップグレードでは新バージョンに含まれない旧名ファイルは dpkg が除去することをダミーパッケージ (1.0→2.0) で実証した。deb 自体はリビルドしていない (バージョン未指定のため)。
+- 検証: `cargo build --workspace --release` 成功 (警告 0 件)。`libtvjp_oneseg.so` (1,804,664 バイト) が生成され、`libtv_player.so` は `target/release/` に生成されなかった。`cargo test --workspace --release` は 72 passed (tvjp) + 2 passed (tv-player)、0 failed、11 ignored。録画 ch27 TS ヘッドレス復号は 424 フレーム (packets=1108、audio 663、NHK携帯G・東京)。`make install` 完了 (旧名ファイルの除去を確認、新名 1,804,664 バイト、channels.toml は保持)。インストール済みバイナリの `--diagnostics` で `player_lib` が新名のパスを指すことを確認 (1seg 9ch / Web 141ch)。GUI: Wayland 側 (ネストした weston、headless バックエンド、1280x720) でワンセグ ch27 がライブ再生 (●ロック、320x180、15.0fps、1167 フレーム表示、NHK携帯G・東京)。X11 フォールバック (Xvfb :98) でも同じくライブ再生 (●ロック、14.98fps、717 フレーム表示)。終了はいずれもクリーンで tvjp / rx1seg の残存なし。
+- GitHub リリースは作成していない。deb はリビルドしていない。
+
 ## pip wheel (項目4、2026-12-24)
 
 - 2026-12-19 の指示の項目4を 2026-12-24 に実装した。pip wheel を作り、pip 経由でインストールできるようにした。

@@ -68,7 +68,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
 fi
 
 BIN="$REPO/target/release/tvjp"
-LIB="$REPO/target/release/libtv_player.so"
+LIB="$REPO/target/release/libtvjp_oneseg.so"
 LIBTVJP="$REPO/target/release/libtvjp.so"
 [ -x "$BIN" ] || { echo "error: $BIN not found (run without --skip-build)" >&2; exit 1; }
 [ -f "$LIB" ] || { echo "error: $LIB not found (cargo build --workspace is required)" >&2; exit 1; }
@@ -102,7 +102,7 @@ if [ "$libtvjp_home_count" -gt 0 ]; then
     strings "$LIBTVJP" | grep "/home/" | sort -u | head -5 >&2
     exit 1
 fi
-echo "   ok: no /home/... strings in tvjp / libtv_player.so / libtvjp.so"
+echo "   ok: no /home/... strings in tvjp / libtvjp_oneseg.so / libtvjp.so"
 
 mkdir -p "$OUT"
 STAGE_TVJP="$OUT/stage-tvjp"
@@ -113,7 +113,7 @@ rm -rf "$STAGE_TVJP" "$STAGE_DEBUG"
 echo "-- stage tvjp"
 install -Dm755 "$BIN" "$STAGE_TVJP/usr/bin/tvjp"
 ln -s tvjp "$STAGE_TVJP/usr/bin/tv-viewer"
-install -Dm755 "$LIB" "$STAGE_TVJP/usr/lib/tvjp/libtv_player.so"
+install -Dm755 "$LIB" "$STAGE_TVJP/usr/lib/tvjp/libtvjp_oneseg.so"
 install -Dm755 "$LIBTVJP" "$STAGE_TVJP/usr/lib/tvjp/libtvjp.so"
 install -Dm644 "$REPO/tvjp.desktop" "$STAGE_TVJP/usr/share/applications/tvjp.desktop"
 install -Dm644 "$REPO/assets/tvjp.svg" "$STAGE_TVJP/usr/share/icons/hicolor/scalable/apps/tvjp.svg"
@@ -162,7 +162,7 @@ License: CC0-1.0
  CC0 1.0 Universal. The full license text is shipped as
  /usr/share/doc/tvjp/CC0-1.0.txt.
  .
- The 1seg player library (libtv_player.so) links the system FFmpeg
+ The 1seg player library (libtvjp_oneseg.so) links the system FFmpeg
  libraries (LGPL) at run time through dlopen; those libraries are
  not shipped in this package. 1seg reception uses rx1seg from the
  separate gr-isdbt-jp package (GPL), run as its own process.
@@ -267,7 +267,7 @@ echo "-- verify: no personal paths / hostname in staged text files"
 # personal path or hostname literal appears in this script. Docs use
 # "$HOME" as a placeholder for the home dir, which the expanded $HOME
 # pattern does not match.
-if grep -rIn -e "$HOME" -e "$(hostname)" "$STAGE_TVJP" "$STAGE_DEBUG" --exclude="tvjp" --exclude="libtv_player.so" --exclude="libtvjp.so" --exclude="tvjp-gui-debug" 2>/dev/null; then
+if grep -rIn -e "$HOME" -e "$(hostname)" "$STAGE_TVJP" "$STAGE_DEBUG" --exclude="tvjp" --exclude="libtvjp_oneseg.so" --exclude="libtvjp.so" --exclude="tvjp-gui-debug" 2>/dev/null; then
     echo "error: personal paths found in staged files" >&2
     exit 1
 fi

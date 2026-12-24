@@ -29,7 +29,7 @@ make install   # ~/.local/bin に入ります (sudo 不要)
 `make install` は次を入れます:
 
 - バイナリ: `~/.local/bin/tvjp`
-- ワンセグ再生部: `~/.local/lib/tvjp/libtv_player.so`
+- ワンセグ再生部: `~/.local/lib/tvjp/libtvjp_oneseg.so`
 - ランチャー: `~/.local/share/applications/tvjp.desktop`
 - アイコン: `~/.local/share/icons/hicolor/scalable/apps/tvjp.svg`
 - 設定: `~/.local/bin/channels.toml` (初回のみ。2回目以降は上書きしないため、
@@ -58,7 +58,7 @@ sudo dpkg -i tvjp_0.6.0-1_amd64.deb
 ```
 
 deb は次を入れます: バイナリ (`/usr/bin/tvjp`、旧名 `tv-viewer` は
-シンボリックリンク)、ワンセグ再生部 (`/usr/lib/tvjp/libtv_player.so`)、
+シンボリックリンク)、ワンセグ再生部 (`/usr/lib/tvjp/libtvjp_oneseg.so`)、
 ランチャー、アイコン、設定の既定 (`/usr/share/tvjp/channels.toml`)。
 初回起動時に設定の既定が `~/tvjp/channels.toml` にコピーされ、以後は
 そちらを使います (アップグレードで上書きされません)。
