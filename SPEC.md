@@ -1548,6 +1548,20 @@ Python 側は `Tvjp.genres()` / `channel(id)` / `config()` /
   `libav*` をリンクしない。FFmpeg なしでも起動する性質は維持
   (1seg は `libtvjp_oneseg.so` 経由のまま)。
 
+### DRM 軽量化テストの TVer 失敗の修正 (2026-12-24)
+
+- 原因: TVer の VOD エピソードページは UA でプレイヤーが変わる。Windows UA (tver-fuji の `user_agent = "windows-chrome"`) ではメインの video.js プレイヤー (`vjs_video_3_html5_api`) + サムネイルオーバーレイの大きな再生ボタン `#episode-play` (`<button aria-label="再生">`、動画全体を覆う) が出る。Linux UA ではミュートのプレビュー再生 (`video-player_html5_api`、約33秒で停止) になるため、Linux UA での再現は別状態になる。
+- `#episode-play` のクリックが再生開始の鍵で、順序が重要。`video.play()` (ミュート含む) を先に呼ぶと、play の promise は解決する (`play-called`) が動画は直後に再停止し (`currentTime` が 0.01〜0.04 ずつしか進まない)、しかも `#episode-play` が DOM から消える。以後はボタンを押せず、再生は永久に始まらない。これが DRM テストの失敗 (150 秒で `paused: true` のまま) の直接の原因。`click_video` (<video> 要素への WebDriver クリック) は `#episode-play` に intercept されて失敗する。
+- `#episode-play` を実クリックすると、初回プロファイルでは年齢アンケートのモーダル (生年月日 `birthYear` / `birthMonth`、性別 `genderCode`、郵便番号 `postCode`、送信ボタン「回答する」) が開く。モーダルが開いた後ならミュート `play()` は通る (動画が再生開始する)。
+- 修正 (`src/chrome.rs` のみ):
+  - テスト側 `poll_main_video`: TVer ではまず `#episode-play` の出現を最大30秒待って実クリックする (新しい `ChromeCmd::ClickSelector` + `click_selector` + `click_css_element`)。その後にアンケートを回答し (`TVER_QUESTIONNAIRE_JS`。ABEMA のアンケート回答と同じ方式で、ダミーの成人プロフィール: 生年1990・生月4・性別は最初のラジオボタン・「回答する」をクリック)、ミュート `play()` をポーリングし続ける (3回までの上限を撤廃。150秒の予算が上限)。クリック前に `play()` を呼ばないことが要点。
+  - 実使用側 `drive_player`: TVer の場合、再生ラウンド後の遅延モーダル処理で同じアンケートに回答する (`answer_tver_questionnaire`。ABEMA の `answer_abema_questionnaire` と同じ形)。モーダルが残るとミュート解除・全画面のボタンクリックが intercept されるため。再生自体はモーダルが開いたままでも始まるが、後段の操作のために閉じる。なお `drive_player` は元から再生ボタンの試行 (`button[aria-label="再生"]` = `#episode-play`) を `play()` より先に行うため、順序の罠にはまらない。
+- 検証 (2026-12-24、エピソードはトップページ先頭の ep9niwjqiy。時刻は各ログに記録):
+  - DRM 軽量化テスト (代表5ch): Wayland 側 (ネストした weston、Embedded Wayland Server 経路) で PASS (132.65 秒)。TVer / ABEMA NEWS / Twitch が `playing: true`、NHK ONE G/E は EME 解決 (ログイン壁のため再生は assert せず)。X11 フォールバック (一時的な Xvfb) でも PASS (120.06 秒)。修正前の同テストは Xvfb で `playing: false` (184.17 秒) と再現し、修正中の再実行でも待機フェーズ無しの版は Xvfb で同じ失敗をしたため、待機フェーズを追加した。
+  - `drive_player` の実使用経路 (一時的な統合テストで確認。コミットには含めない): ep9niwjqiy と第2エピソード epwohh81rt の両方で再生開始 (`played: true`、アンケートモーダルは閉じる、全画面化も確認)。ただし `soundOn` は `false` のままになる場合がある (js-play 内の500ms後ミュート解除がドライバのミュート解除ステップより先に走り、`__tvAutoplay.soundOn` の書き込みが `video.muted` の場合にしか行われない既存の報告上の癖。動画自体は `muted: false` で音声あり。今回の項目の範囲外のため修正していない)。
+  - GUI (ネストした weston、修正ビルド): TVer ライブ (tver-fuji) は `playing: true`、`played=true`、`soundOn=true`、`fullscreen=true` (Embedded Wayland Server は clients 2、toplevel_mapped)。ABEMA NEWS も同様に PASS。1seg の確認は今回の項目の範囲外。
+  - 単体テスト: `cargo test --workspace --release` は 72 passed (tvjp) + 2 passed (tv-player)、0 failed。
+
 ### pip wheel (項目4、2026-12-24)
 
 - パッケージングは setuptools を選択 (maturin は不採用)。maturin は

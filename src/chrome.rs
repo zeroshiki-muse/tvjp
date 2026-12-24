@@ -805,6 +805,14 @@ enum ChromeCmd {
     ClickVideo {
         reply: Sender<Result<bool>>,
     },
+    /// Click the element matching a CSS selector (a trusted user
+    /// gesture, like ClickVideo). Returns whether one was found and
+    /// clicked; false when it is not found, not interactable, or the
+    /// click is intercepted.
+    ClickSelector {
+        selector: String,
+        reply: Sender<Result<bool>>,
+    },
     /// Move/resize the Chrome window onto the egui video tile.
     /// (x, y, w, h) is the tile's screen rect in physical pixels;
     /// `parent` is the egui window's X window id, used to raise
@@ -1024,6 +1032,21 @@ impl ChromeBackend {
         reply_rx
             .recv_timeout(timeout)
             .context("chrome click_video timed out")?
+    }
+
+    /// Click the element matching `selector` (blocking, up to
+    /// `timeout`). Returns whether one was found and clicked.
+    pub fn click_selector(&self, selector: &str, timeout: Duration) -> Result<bool> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Result<bool>>();
+        self.tx
+            .send(ChromeCmd::ClickSelector {
+                selector: selector.to_string(),
+                reply: reply_tx,
+            })
+            .context("chrome driver thread is gone")?;
+        reply_rx
+            .recv_timeout(timeout)
+            .context("chrome click_selector timed out")?
     }
 
     /// Snapshot of the driver state (for the GUI status line).
@@ -1355,6 +1378,34 @@ const ABEMA_QUESTIONNAIRE_JS: &str = r#"return (() => {
   return 'no-questionnaire';
 })()"#;
 
+/// TVer's age questionnaire (生年月日 + 性別 + 郵便番号). It appears
+/// only sometimes (first visit / fresh profile): clicking the
+/// episode's big play button (#episode-play, aria-label="再生")
+/// opens it instead of starting playback. Answer it with a dummy
+/// adult profile (no account involved), like ABEMA's. Returns
+/// "answered", "no-submit" (the form is open but its submit button
+/// is not there yet — retry), or "no-questionnaire". Only a form
+/// with a birthYear input counts as the questionnaire.
+const TVER_QUESTIONNAIRE_JS: &str = r#"return (() => {
+  const by = document.querySelector('input[name=birthYear]');
+  if (!by) return 'no-questionnaire';
+  let root = by;
+  for (let i = 0; i < 10 && root.parentElement; i++) root = root.parentElement;
+  const set = (el, val) => {
+    const s = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    s.call(el, val);
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+  };
+  set(by, '1990');
+  const bm = root.querySelector('input[name=birthMonth]');
+  if (bm) set(bm, '4');
+  const g = root.querySelector('input[name=genderCode]');
+  if (g) g.click();
+  const go = Array.from(root.querySelectorAll('button')).find(b => (b.textContent || '').trim() === '回答する');
+  if (go) { go.click(); return 'answered'; }
+  return 'no-submit';
+})()"#;
+
 /// Fill the player container (video + its controls) so it covers
 /// the Chrome window. The container is the smallest ancestor of
 /// the main video that also holds the visible control buttons
@@ -1552,6 +1603,40 @@ async fn answer_abema_questionnaire(
             }
             Err(e) => {
                 log::info!("chrome: player driver: ABEMA questionnaire eval failed: {e:#}");
+                return false;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        if stale() {
+            return false;
+        }
+    }
+    false
+}
+
+/// Answer TVer's age questionnaire, if it is showing. Best
+/// effort; it opens when the episode's big play button is clicked
+/// (fresh profile). Retries while its submit button is not there
+/// yet ("no-submit"); stops at once on "answered" or
+/// "no-questionnaire". Mirrors answer_abema_questionnaire.
+async fn answer_tver_questionnaire(
+    d: &WebDriver,
+    state: &Arc<Mutex<ChromeState>>,
+    gen: u64,
+) -> bool {
+    let stale = || state.lock().unwrap().drive_gen != gen;
+    for _ in 0..3 {
+        match drv_eval(d, TVER_QUESTIONNAIRE_JS).await {
+            Ok(v) if v.as_str() == Some("answered") => {
+                log::info!("chrome: player driver: TVer questionnaire answered");
+                return true;
+            }
+            Ok(v) if v.as_str() == Some("no-questionnaire") => return false,
+            Ok(v) => {
+                log::info!("chrome: player driver: TVer questionnaire -> {v}");
+            }
+            Err(e) => {
+                log::info!("chrome: player driver: TVer questionnaire eval failed: {e:#}");
                 return false;
             }
         }
@@ -1878,6 +1963,13 @@ async fn drive_player(d: WebDriver, state: Arc<Mutex<ChromeState>>, gen: u64) {
         .await
         .map(|v| v.as_str().unwrap_or("").contains("abema.tv"))
         .unwrap_or(false);
+    // TVer only: its age questionnaire opens when the episode's big
+    // play button is clicked (see TVER_QUESTIONNAIRE_JS), so it is
+    // answered in the late-dismiss step below, not here.
+    let on_tver = drv_eval(&d, "return location.hostname;")
+        .await
+        .map(|v| v.as_str().unwrap_or("").contains("tver.jp"))
+        .unwrap_or(false);
     if on_abema {
         answer_abema_questionnaire(&d, &state, gen).await;
     }
@@ -2054,6 +2146,18 @@ async fn drive_player(d: WebDriver, state: Arc<Mutex<ChromeState>>, gen: u64) {
     }
     if on_abema {
         answer_abema_questionnaire(&d, &state, gen).await;
+    }
+    if on_tver {
+        // TVer's age questionnaire (birthYear / birthMonth / gender
+        // / postCode) opens when the episode's big play button
+        // (#episode-play) is clicked, and covers the player: answer
+        // it with a dummy adult profile (no account involved), like
+        // ABEMA's. Playback itself does not need this (muted play()
+        // works with the modal open), but the modal would intercept
+        // the unmute / fullscreen clicks below. Runs here, after the
+        // play rounds, because the modal only exists once the play
+        // button has been clicked.
+        answer_tver_questionnaire(&d, &state, gen).await;
     }
     if stale() {
         return;
@@ -3088,6 +3192,23 @@ async fn run_driver(
                 };
                 let _ = reply.send(res);
             }
+            ChromeCmd::ClickSelector { selector, reply } => {
+                let res = match &session {
+                    None => Err(anyhow::anyhow!("no Chrome session open")),
+                    Some(d) => {
+                        match tokio::time::timeout(
+                            Duration::from_secs(30),
+                            click_css_element(d, &selector),
+                        )
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => Err(anyhow::anyhow!("click_selector timed out (30 s)")),
+                        }
+                    }
+                };
+                let _ = reply.send(res);
+            }
             ChromeCmd::Follow { x, y, w, h, parent } => {
                 win.last_follow = Some((x, y, w, h, parent));
                 if wayland_socket.is_some() {
@@ -3244,6 +3365,22 @@ async fn click_first_video(driver: &WebDriver) -> Result<bool> {
     use thirtyfour::By;
     let found = driver.find(By::Tag("video")).await;
     match found {
+        Ok(elem) => {
+            elem.click().await?;
+            Ok(true)
+        }
+        Err(_) => Ok(false),
+    }
+}
+
+/// Click the element matching a CSS selector. A WebDriver click is
+/// a trusted user gesture, so it counts as user activation for
+/// autoplay (a JS .click() would not). Returns false when the
+/// element is not found; an intercepted click is an error, like
+/// click_first_video.
+async fn click_css_element(driver: &WebDriver, selector: &str) -> Result<bool> {
+    use thirtyfour::By;
+    match driver.find(By::Css(selector)).await {
         Ok(elem) => {
             elem.click().await?;
             Ok(true)
@@ -3601,11 +3738,32 @@ mod tests {
     /// and unmutes it once playback is confirmed. A real user clicking
     /// in the Chrome window (the app's actual use) counts as a gesture,
     /// so this is a test-only workaround.
-    fn poll_main_video(backend: &ChromeBackend, budget: Duration) -> bool {
+    ///
+    /// TVer (Windows UA) gates VOD playback behind the episode's big
+    /// play button (#episode-play, covering the video): a muted
+    /// play() before that click is swallowed (the video re-pauses at
+    /// ~0.0x s) and the click also makes the button disappear, so the
+    /// button is clicked first, before any play() poke — and on TVer
+    /// the poll waits for the button to mount (up to 30 s) before
+    /// poking at all, since a poke in the first iterations (before
+    /// the player mounts) destroys the button the same way. The
+    /// click opens TVer's age questionnaire on a fresh profile; it
+    /// is answered, then muted play() is poked on every iteration
+    /// until the video plays (no poke cap: the budget bounds the
+    /// loop). `is_tver` selects the wait phase; other services poke
+    /// from the first iteration.
+    fn poll_main_video(
+        backend: &ChromeBackend,
+        budget: Duration,
+        is_tver: bool,
+    ) -> bool {
         let deadline = std::time::Instant::now() + budget;
         let mut prev_t: Option<f64> = None;
         let mut clicked = false;
-        let mut pokes = 0;
+        let mut ep_clicked = false;
+        let mut ep_settled = !is_tver;
+        let ep_wait_deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut tver_answered = false;
         let mut unmuted = false;
         while std::time::Instant::now() < deadline {
             let v = match backend.eval(VIDEO_JS, Duration::from_secs(30)) {
@@ -3656,7 +3814,46 @@ mod tests {
                     }
                 }
                 prev_t = t;
-            } else if pokes < 3 {
+            } else {
+                if !ep_settled {
+                    // TVer gate first (see the fn doc): wait for the
+                    // button to mount and click it before any play()
+                    // poke or video click. Give up waiting after 30 s
+                    // (the button may genuinely be absent if the
+                    // site changes) and fall through to poking.
+                    match backend.click_selector("#episode-play", Duration::from_secs(30)) {
+                        Ok(true) => {
+                            eprintln!("click #episode-play -> true");
+                            ep_clicked = true;
+                            ep_settled = true;
+                        }
+                        Ok(false) => {
+                            eprintln!("click #episode-play -> false (not present)");
+                            if std::time::Instant::now() >= ep_wait_deadline {
+                                eprintln!(
+                                    "click #episode-play: wait expired, continuing without it"
+                                );
+                                ep_settled = true;
+                            }
+                        }
+                        Err(e) => eprintln!("click #episode-play failed: {e:#}"),
+                    }
+                    std::thread::sleep(Duration::from_secs(3));
+                    continue;
+                }
+                // The button is clicked (or the wait expired): answer
+                // the age questionnaire it opens, then poke play().
+                if ep_clicked && !tver_answered {
+                    match backend.eval(TVER_QUESTIONNAIRE_JS, Duration::from_secs(30)) {
+                        Ok(r) => {
+                            eprintln!("tver questionnaire -> {r}");
+                            if r.as_str() == Some("answered") {
+                                tver_answered = true;
+                            }
+                        }
+                        Err(e) => eprintln!("tver questionnaire eval failed: {e:#}"),
+                    }
+                }
                 // One real WebDriver click (trusted gesture), then
                 // muted play() as a deterministic fallback.
                 if !clicked {
@@ -3675,7 +3872,6 @@ mod tests {
                     Ok(r) => eprintln!("muted play() -> {r}"),
                     Err(e) => eprintln!("muted play() eval failed: {e:#}"),
                 }
-                pokes += 1;
             }
             std::thread::sleep(Duration::from_secs(3));
         }
@@ -3683,9 +3879,11 @@ mod tests {
     }
 
     /// DRM services (TVer / ABEMA / NHK ONE) in real Chrome.
-    /// Ignored by default: needs a display (Xvfb), google-chrome +
+    /// Ignored by default: needs a Wayland session (nested weston;
+    /// the embedded Wayland server path), google-chrome +
     /// chromedriver, and network; takes minutes. Run with:
-    ///   xvfb-run -a cargo test --release -- --ignored chrome_drm
+    ///   WAYLAND_DISPLAY=<nested weston socket> cargo test --release -- --ignored chrome_drm
+    /// (Xvfb is only the X11-fallback regression check.)
     /// Checks per service: EME (com.widevine.alpha) resolves on every
     /// selenium-chrome channel. A playing <video> (paused=false,
     /// currentTime advances) is asserted only where the entry page has
@@ -3862,7 +4060,11 @@ mod tests {
             }
             // Poll for the main video playing (up to 150 s: the main
             // content is preceded by a ~15 s pre-roll ad).
-            let playing = poll_main_video(&backend, Duration::from_secs(150));
+            let playing = poll_main_video(
+                &backend,
+                Duration::from_secs(150),
+                w.id == "tver-fuji",
+            );
             eprintln!("playing: {playing}");
             assert!(playing, "{}: no playing video in 150 s", w.id);
         }
