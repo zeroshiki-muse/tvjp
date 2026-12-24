@@ -184,11 +184,27 @@ pub struct ViewerApp {
     refresh_rx: MpscReceiver<RefreshResult>,
     refresh_tx: Sender<RefreshResult>,
     playing: bool,
+    /// Loading indicator (item 3): true from channel start until
+    /// playback is confirmed (1seg/file: first frame shown; Web/
+    /// Chrome: the main <video> reports `loading: false`, polled
+    /// by `poll_web_loading`; CEF: first tile frame; Servo:
+    /// backend running). Cleared on stop / error / EOF, and for
+    /// Chrome after 60 s without confirmation (see
+    /// `poll_web_loading`). Drives the status-bar toggle glyph and
+    /// the debug-state `loading` field.
+    loading: bool,
+    /// In-flight async video-state poll for the Chrome loading
+    /// check (None = none running).
+    web_loading_rx: Option<std::sync::mpsc::Receiver<anyhow::Result<serde_json::Value>>>,
+    /// When the last loading poll was launched (1/s throttle).
+    web_loading_last_try: Option<Instant>,
+    /// Poll attempts used for the current load (cap: 60).
+    web_loading_tries: u32,
     /// Last channel started (see `LastPlayed`).
     last_played: Option<LastPlayed>,
     /// App-wide fullscreen (F11): winit fullscreen + the channel
     /// list / status bar hidden, video only. Toggled by F11 (or
-    /// the 全画面 button); see `toggle_fullscreen`.
+    /// the status-bar ⛶ button); see `toggle_fullscreen`.
     fullscreen: bool,
     /// Until when the "全画面表示中 — F11で終了" hint is shown
     /// after entering fullscreen.
@@ -328,6 +344,10 @@ impl ViewerApp {
             refresh_rx,
             refresh_tx,
             playing: false,
+            loading: false,
+            web_loading_rx: None,
+            web_loading_last_try: None,
+            web_loading_tries: 0,
             last_played: None,
             fullscreen: false,
             fullscreen_hint_until: None,
@@ -597,6 +617,7 @@ impl ViewerApp {
         self.current_web = Some(channel.clone());
         self.current = None;
         self.playing = true; // drives the repaint loop (pump + frames)
+        self.loading = true;
         self.status = format!("Web: {} {}", channel.id, channel.name);
         log::info!("web channel -> {} {}", channel.id, channel.url);
     }
@@ -673,6 +694,7 @@ impl ViewerApp {
         // application once it mounts (poll_web_volume retries).
         self.web_volume_dirty = true;
         self.web_volume_tries = 0;
+        self.loading = true;
         log::info!("chrome channel -> {} {}", channel.id, channel.url);
     }
 
@@ -729,6 +751,7 @@ impl ViewerApp {
         self.current = None;
         self.playing = true; // drives the repaint loop (status polling)
         self.status = format!("Servo: {} {} (別ウィンドウ)", channel.id, channel.name);
+        self.loading = true;
         log::info!("servo channel -> {} {}", channel.id, channel.url);
     }
 
@@ -812,6 +835,7 @@ impl ViewerApp {
         self.last_shown_pts = None;
         self.audio_fwd_samples = 0;
         self.playing = true;
+        self.loading = true;
         // Fresh event channels for this player: the previous player's
         // queued events (notably its Finished on EOF, which can arrive
         // after stop_playback() drained the queue, and its queued audio
@@ -878,6 +902,9 @@ impl ViewerApp {
             self.stop_oneseg();
         }
         self.status = "停止しました".to_string();
+        self.loading = false;
+        self.web_loading_rx = None;
+        self.web_loading_tries = 0;
     }
 
     /// Resume the channel stopped by `stop_playback` (status-bar ▶
@@ -979,6 +1006,10 @@ impl ViewerApp {
         self.web_volume_dirty = false;
         self.web_volume_rx = None;
         self.web_volume_tries = 0;
+        // Same for the pending loading poll.
+        self.loading = false;
+        self.web_loading_rx = None;
+        self.web_loading_tries = 0;
         self.current_web = None;
         self.web_texture = None;
         self.web_size = (0, 0);
@@ -1082,6 +1113,65 @@ impl ViewerApp {
                     self.web_volume_rx = Some(rx);
                     self.web_volume_last_try = Some(Instant::now());
                     self.web_volume_tries += 1;
+                }
+            }
+        }
+    }
+
+    /// Drive the Chrome loading check (called from logic() while
+    /// `loading` on a Chrome channel): launch an async video-state
+    /// eval at most once a second, and clear `loading` once the
+    /// returned state reports `loading: false` (the video is
+    /// playing, has played, or is paused but ready — see
+    /// `VIDEO_STATE_JS`). Gives up after 60 tries (e.g. a page
+    /// whose player never mounts, like a login wall): the button
+    /// falls back to ■/▶ instead of showing loading forever.
+    fn poll_web_loading(&mut self) {
+        // A reply arrived: check it against the request.
+        let mut reply: Option<anyhow::Result<serde_json::Value>> = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.web_loading_rx {
+            match rx.try_recv() {
+                Ok(v) => reply = Some(v),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => disconnected = true,
+            }
+        }
+        if disconnected || reply.is_some() {
+            self.web_loading_rx = None;
+        }
+        if let Some(res) = reply {
+            match res {
+                Ok(v) => {
+                    if v.get("loading").and_then(|x| x.as_bool()) == Some(false) {
+                        self.loading = false;
+                        self.web_loading_tries = 0;
+                        return;
+                    }
+                    // Else: still loading; the next attempt retries.
+                }
+                Err(e) => {
+                    log::debug!("web loading poll failed: {e:#}");
+                }
+            }
+        }
+        if self.web_loading_rx.is_none() {
+            let due = match self.web_loading_last_try {
+                None => true,
+                Some(t) => t.elapsed() >= Duration::from_secs(1),
+            };
+            if due {
+                if self.web_loading_tries >= 60 {
+                    self.web_loading_tries = 0;
+                    log::warn!("web loading: no playback confirmed after 60s, clearing loading display");
+                    self.loading = false;
+                    return;
+                }
+                let rx = self.chrome.as_ref().map(|c| c.video_state_async());
+                if let Some(rx) = rx {
+                    self.web_loading_rx = Some(rx);
+                    self.web_loading_last_try = Some(Instant::now());
+                    self.web_loading_tries += 1;
                 }
             }
         }
@@ -1878,10 +1968,12 @@ impl ViewerApp {
                 }
                 PlayerEvent::Finished => {
                     self.playing = false;
+                    self.loading = false;
                     self.status = "終了 (EOF)".to_string();
                 }
                 PlayerEvent::Error(e) => {
                     self.playing = false;
+                    self.loading = false;
                     self.status = format!("エラー: {e}");
                     log::error!("player error: {e}");
                 }
@@ -1974,6 +2066,7 @@ impl ViewerApp {
             "version": env!("CARGO_PKG_VERSION"),
             "git_commit": option_env!("TVJP_GIT_HASH").unwrap_or("unknown"),
             "playing": self.playing,
+            "loading": self.loading,
             "fullscreen": self.fullscreen,
             "status": self.status,
             "genre_filter": self.genre_filter,
@@ -2098,6 +2191,12 @@ impl eframe::App for ViewerApp {
             web::pump();
         }
         self.drain_events(ctx);
+        // 1seg/file: the first shown frame ends loading (the
+        // texture is cleared by start_player, so None means no
+        // picture yet).
+        if self.loading && self.current.is_some() && self.texture.is_some() {
+            self.loading = false;
+        }
         // Upload a new web frame, if CEF painted one (CEF backend only;
         // separate-window backends show a placeholder, not a tile).
         // The embedded Wayland server publishes Chrome's frames the
@@ -2128,6 +2227,11 @@ impl eframe::App for ViewerApp {
             if let Some(web) = &self.web {
                 if let Some((w, h, bgra, serial)) = web.latest_frame(self.web_frame_serial) {
                     self.web_frame_serial = serial;
+                    // First tile frame ends loading (CEF has no
+                    // video-state poll).
+                    if self.loading {
+                        self.loading = false;
+                    }
                     // BGRA (CEF) -> RGBA (egui).
                     let mut rgba = Vec::with_capacity(bgra.len());
                     for px in bgra.chunks_exact(4) {
@@ -2193,6 +2297,11 @@ impl eframe::App for ViewerApp {
         if self.is_chrome_channel() {
             self.poll_web_volume();
         }
+        // Web loading: poll the main <video> state until playback
+        // is confirmed (see poll_web_loading).
+        if self.loading && self.is_chrome_channel() {
+            self.poll_web_loading();
+        }
         // Channel refresh: apply the background thread's result
         // (new config + summary, or an error).
         if let Ok(result) = self.refresh_rx.try_recv() {
@@ -2219,6 +2328,9 @@ impl eframe::App for ViewerApp {
                 let st = servo.state();
                 if let Some(e) = st.last_error {
                     self.status = format!("Servo: {e}");
+                }
+                if self.loading && st.running {
+                    self.loading = false;
                 }
             }
         }
@@ -2339,12 +2451,6 @@ impl eframe::App for ViewerApp {
                 if ui.button("チャンネル更新").clicked() {
                     self.start_refresh();
                 }
-                // App-wide fullscreen (F11). The button is only
-                // visible while windowed (the panel is hidden in
-                // fullscreen); exiting fullscreen is via F11.
-                if ui.button("全画面 (F11)").clicked() {
-                    self.toggle_fullscreen(ui.ctx());
-                }
                 if self.refresh_running {
                     ui.label("更新中…");
                 }
@@ -2459,15 +2565,35 @@ impl eframe::App for ViewerApp {
             } else {
                 self.service_info.service_name.clone()
             };
+            // One row: channel controls on the left, volume on the
+            // right, service / event / status in the middle
+            // (truncated so the row stays one line).
             ui.horizontal(|ui| {
-                // Play/stop toggle (moved here from the channel list,
-                // 2026-12-24): ■ while playing, ▶ while stopped.
-                // Works for 1seg and web channels alike. Disabled
-                // when nothing has ever played (nothing to resume).
-                let label = if self.is_playing() { "■" } else { "▶" };
+                // Left: previous, play/stop toggle, next, then the
+                // fullscreen button with a small gap. The toggle
+                // shows ⏳ while loading (channel start until
+                // playback is confirmed, see `loading`).
+                if ui.button("|◀◀").on_hover_text("前のチャンネル").clicked() {
+                    self.play_prev_channel();
+                }
+                let label = if self.loading {
+                    "⏳"
+                } else if self.is_playing() {
+                    "■"
+                } else {
+                    "▶"
+                };
                 let can_toggle = self.is_playing() || self.last_played.is_some();
+                let toggle_tip = if self.loading {
+                    "読み込み中… — クリックで停止"
+                } else if self.is_playing() {
+                    "停止"
+                } else {
+                    "再生"
+                };
                 if ui
                     .add_enabled(can_toggle, egui::Button::new(label))
+                    .on_hover_text(toggle_tip)
                     .clicked()
                 {
                     if self.is_playing() {
@@ -2476,76 +2602,96 @@ impl eframe::App for ViewerApp {
                         self.resume_playback();
                     }
                 }
+                if ui.button("▶▶|").on_hover_text("次のチャンネル").clicked() {
+                    self.play_next_channel();
+                }
                 // The lock/sync status lives on the playing channel's
                 // button; only the stopped state is shown here.
                 if !self.is_playing() && self.last_played.is_some() {
                     ui.label("○ 停止中");
                 }
+                ui.add_space(8.0);
+                if ui.button("⛶").on_hover_text("全画面 (F11)").clicked() {
+                    self.toggle_fullscreen(ui.ctx());
+                }
+                // Middle: service / event / status / stream info.
+                // The event text and the file-mode note live on the
+                // status tooltip instead of their own row.
                 ui.separator();
                 ui.label(service);
                 if !self.service_info.event_title.is_empty() {
-                    ui.separator();
-                    ui.label(&self.service_info.event_title);
+                    ui.add(egui::Label::new(&self.service_info.event_title).truncate());
                 }
-            });
-            if !self.service_info.event_text.is_empty() {
-                ui.label(&self.service_info.event_text);
-            }
-            ui.horizontal(|ui| {
                 if let Some(info) = &self.stream_info {
-                    ui.label(format!(
-                        "{}x{} {:.1}fps 音声{} {} 同期 表示{} 破棄{}",
-                        info.width,
-                        info.height,
-                        info.fps,
-                        if info.has_audio { "あり" } else { "なし" },
-                        info.decoder,
-                        self.scheduler.shown,
-                        self.scheduler.dropped
-                    ));
-                    ui.separator();
+                    ui.add(
+                        egui::Label::new(format!(
+                            "{}x{} {:.1}fps 音声{} {} 同期 表示{} 破棄{}",
+                            info.width,
+                            info.height,
+                            info.fps,
+                            if info.has_audio { "あり" } else { "なし" },
+                            info.decoder,
+                            self.scheduler.shown,
+                            self.scheduler.dropped
+                        ))
+                        .truncate(),
+                    );
                 }
-                ui.label(&self.status);
-                ui.separator();
-                ui.label("F11: 全画面");
+                let mut status_tip = String::new();
+                if !self.service_info.event_text.is_empty() {
+                    status_tip.push_str(&self.service_info.event_text);
+                }
                 if self.file_mode.is_some() {
-                    ui.separator();
-                    ui.label("(ファイル再生)");
+                    if !status_tip.is_empty() {
+                        status_tip.push('\n');
+                    }
+                    status_tip.push_str("(ファイル再生)");
                 }
-            });
-            // Volume for the current source (item 5): slider 0-100%
-            // + mute toggle. 1seg takes it at once (cpal gain); a
-            // Chrome channel applies it to the page's main <video>
-            // (poll_web_volume). CEF / Servo backends have no volume
-            // path, so the value is stored but has no effect there
-            // (see SPEC.md).
-            ui.horizontal(|ui| {
-                ui.label("音量:");
-                let mut pct = self.volume * 100.0;
-                let resp = ui.add(
-                    egui::Slider::new(&mut pct, 0.0..=100.0)
-                        .suffix("%")
-                        .fixed_decimals(0),
-                );
-                if resp.changed() {
-                    self.volume = (pct / 100.0).clamp(0.0, 1.0);
-                    self.apply_volume();
+                let status_resp = ui.add(egui::Label::new(&self.status).truncate());
+                if !status_tip.is_empty() {
+                    status_resp.on_hover_text(status_tip);
                 }
-                if resp.drag_stopped() {
-                    self.save_volume_setting();
-                }
-                if ui.toggle_value(&mut self.muted, "ミュート").changed() {
-                    self.apply_volume();
-                    self.save_volume_setting();
-                }
+                // Right: volume (speaker button + slider), pinned
+                // to the right edge. Added last so it takes from
+                // the right of what is left. The numeric value and
+                // the mute state live on the tooltips, not in the
+                // row (item 8).
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut pct = self.volume * 100.0;
+                    let resp = ui
+                        .add(
+                            egui::Slider::new(&mut pct, 0.0..=100.0)
+                                .show_value(false)
+                                .fixed_decimals(0),
+                        )
+                        .on_hover_text(format!("音量: {:.0}%", self.volume * 100.0));
+                    if resp.changed() {
+                        self.volume = (pct / 100.0).clamp(0.0, 1.0);
+                        self.apply_volume();
+                    }
+                    if resp.drag_stopped() {
+                        self.save_volume_setting();
+                    }
+                    let speaker = if self.muted { "🔇" } else { "🔊" };
+                    let speaker_tip = if self.muted {
+                        format!("ミュート中 — クリックで解除 (音量 {:.0}%)", self.volume * 100.0)
+                    } else {
+                        format!("クリックでミュート (音量 {:.0}%)", self.volume * 100.0)
+                    };
+                    if ui.button(speaker).on_hover_text(speaker_tip).clicked() {
+                        self.muted = !self.muted;
+                        self.apply_volume();
+                        self.save_volume_setting();
+                    }
+                });
             });
         });
         } // !self.fullscreen: panels hidden in fullscreen
 
         // Transient hint just after entering fullscreen (the
-        // panels, including the 全画面 button, are hidden, so the
-        // exit key has to be discoverable). Shown ~3 s, then the
-        // window shows nothing but the video.
+        // panels, including the status-bar ⛶ button, are hidden,
+        // so the exit key has to be discoverable). Shown ~3 s,
+        // then the window shows nothing but the video.
         if self.fullscreen {
             if let Some(until) = self.fullscreen_hint_until {
                 if Instant::now() < until {
