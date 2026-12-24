@@ -37,12 +37,22 @@ Example:
     # profile; the GUI profile is untouched):
     with tv.play("abema-news") as session:
         print(session.state())
+        print(session.video())       # main <video> state
+        print(session.pause())       # pause; resume() to play again
+        print(session.mute(True))    # mute; volume(0.5) sets volume
         print(session.eval(
             "return (()=>{const v=document.querySelector('video');"
             "return v?{paused:v.paused,currentTime:v.currentTime}:null})()"))
 
     # Channel refresh (headless Chrome + network; takes a while):
     print(tv.refresh())
+
+    # Genres, one channel, settings, audio mode, browser version:
+    print(tv.genres())
+    print(tv.channel("ch27"))
+    print(tv.config())
+    print(tv.set_audio_mode("main"))
+    print(tv.chrome_version())
 """
 
 import ctypes
@@ -121,25 +131,43 @@ class _Lib:
             "tvjp_diagnostics",
             "tvjp_wayland_status",
             "tvjp_chromedriver",
+            "tvjp_chrome_version",
+            "tvjp_genres",
             "tvjp_last_error",
         ):
             fn = getattr(lib, name)
             fn.restype = c_void_p
             fn.argtypes = []
-        for name in ("tvjp_channels", "tvjp_refresh"):
+        for name in ("tvjp_channels", "tvjp_config", "tvjp_refresh"):
             fn = getattr(lib, name)
             fn.restype = c_void_p
             fn.argtypes = [c_str]
+        for name in ("tvjp_channel", "tvjp_set_audio_mode"):
+            fn = getattr(lib, name)
+            fn.restype = c_void_p
+            fn.argtypes = [c_str, c_str]
         lib.tvjp_free_string.restype = None
         lib.tvjp_free_string.argtypes = [c_void_p]
         lib.tvjp_chrome_available.restype = ctypes.c_bool
         lib.tvjp_chrome_available.argtypes = []
         lib.tvjp_play_start.restype = c_void_p
         lib.tvjp_play_start.argtypes = [c_str, c_str]
-        lib.tvjp_play_state.restype = c_void_p
-        lib.tvjp_play_state.argtypes = [c_void_p]
+        for name in (
+            "tvjp_play_state",
+            "tvjp_play_video",
+            "tvjp_play_pause",
+            "tvjp_play_resume",
+            "tvjp_play_click_video",
+        ):
+            fn = getattr(lib, name)
+            fn.restype = c_void_p
+            fn.argtypes = [c_void_p]
         lib.tvjp_play_eval.restype = c_void_p
         lib.tvjp_play_eval.argtypes = [c_void_p, c_str]
+        lib.tvjp_play_mute.restype = c_void_p
+        lib.tvjp_play_mute.argtypes = [c_void_p, ctypes.c_bool]
+        lib.tvjp_play_volume.restype = c_void_p
+        lib.tvjp_play_volume.argtypes = [c_void_p, ctypes.c_double]
         lib.tvjp_play_stop.restype = None
         lib.tvjp_play_stop.argtypes = [c_void_p]
 
@@ -199,6 +227,67 @@ class Session:
             raise TvjpError("session is closed")
         return self._lib._call(self._lib._lib.tvjp_play_state, self._handle)
 
+    def video(self):
+        """Main <video> state: exists, paused, muted, volume,
+        current_time, duration, ready_state, width, height.
+        ``exists`` is False while the player is still mounting."""
+        if self._closed:
+            raise TvjpError("session is closed")
+        value = self._lib._call(self._lib._lib.tvjp_play_video, self._handle)
+        return value.get("video")
+
+    def pause(self):
+        """Pause the main video; returns its state afterwards."""
+        if self._closed:
+            raise TvjpError("session is closed")
+        value = self._lib._call(self._lib._lib.tvjp_play_pause, self._handle)
+        return value.get("video")
+
+    def resume(self):
+        """Resume the main video; returns its state once the play
+        promise settles. Some players refuse a bare ``play()``
+        (TVer aborts it): then the returned state still says
+        ``paused: True`` — check it instead of assuming success."""
+        if self._closed:
+            raise TvjpError("session is closed")
+        value = self._lib._call(self._lib._lib.tvjp_play_resume, self._handle)
+        return value.get("video")
+
+    def mute(self, muted=True):
+        """Mute (default) or unmute the main video; returns its
+        state afterwards, with the actual ``muted`` value (a player
+        can re-apply its own muted state, so check the return)."""
+        if self._closed:
+            raise TvjpError("session is closed")
+        value = self._lib._call(
+            self._lib._lib.tvjp_play_mute, self._handle, bool(muted)
+        )
+        return value.get("video")
+
+    def volume(self, level):
+        """Set the main video's volume (0.0-1.0, clamped); returns
+        its state afterwards, with the actual ``volume``."""
+        if self._closed:
+            raise TvjpError("session is closed")
+        value = self._lib._call(
+            self._lib._lib.tvjp_play_volume, self._handle, float(level)
+        )
+        return value.get("video")
+
+    def click_video(self):
+        """Click the first <video> element (Selenium element click,
+        the same gesture the DRM tests use). Returns True when a
+        video was found and clicked. Raises TvjpError when another
+        element covers the video's centre ("element click
+        intercepted"). Note: on most players a click on the video
+        toggles play/pause."""
+        if self._closed:
+            raise TvjpError("session is closed")
+        value = self._lib._call(
+            self._lib._lib.tvjp_play_click_video, self._handle
+        )
+        return bool(value.get("clicked"))
+
     def eval(self, script):
         """Run JavaScript in the page; returns the ``value`` field."""
         if self._closed:
@@ -235,11 +324,42 @@ class Tvjp:
         """Version + build info: version, git_commit, features."""
         return self._lib._call(self._lib._lib.tvjp_version)
 
+    def genres(self):
+        """Known genres, in the GUI's radio-button order."""
+        return self._lib._call(self._lib._lib.tvjp_genres)
+
     def channels(self, path=None):
         """Channel list: 1seg + web channels, counts, config path."""
         return self._lib._call(
             self._lib._lib.tvjp_channels, _encode(path)
         )
+
+    def channel(self, channel_id, path=None):
+        """One channel by id: {"kind": "1seg"|"web", "channel": {...}}.
+        Raises TvjpError for an unknown id."""
+        return self._lib._call(
+            self._lib._lib.tvjp_channel, _encode(channel_id), _encode(path)
+        )
+
+    def config(self, path=None):
+        """Tuner / playback settings from channels.toml."""
+        return self._lib._call(
+            self._lib._lib.tvjp_config, _encode(path)
+        )
+
+    def set_audio_mode(self, mode, path=None):
+        """Set the 1seg audio mode ("stereo", "main", or "sub") —
+        the GUI's audio-mode buttons. Written back to
+        channels.toml (the writable copy when path is None).
+        Raises TvjpError for an unknown mode."""
+        return self._lib._call(
+            self._lib._lib.tvjp_set_audio_mode, _encode(mode), _encode(path)
+        )
+
+    def chrome_version(self):
+        """The browser the selenium-chrome backend would use:
+        browser, version, path, widevine (DRM support)."""
+        return self._lib._call(self._lib._lib.tvjp_chrome_version)
 
     def diagnostics(self, path=None):
         """The ``tvjp --diagnostics`` report as a dict."""

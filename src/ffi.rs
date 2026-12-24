@@ -21,9 +21,12 @@
 //!   allocation failure), so the caller can always parse the result.
 //! - Playback sessions are opaque handles (`TvjpSession *`):
 //!   `tvjp_play_start` opens a headless Chrome session for one web
-//!   channel, `tvjp_play_state` / `tvjp_play_eval` observe it, and
-//!   `tvjp_play_stop` closes Chrome and frees the handle. A session
-//!   must be used from one thread at a time.
+//!   channel, `tvjp_play_state` / `tvjp_play_eval` observe it,
+//!   `tvjp_play_video` / `tvjp_play_pause` / `tvjp_play_resume` /
+//!   `tvjp_play_mute` / `tvjp_play_volume` / `tvjp_play_click_video`
+//!   drive the page's main `<video>` (the player driver's selection
+//!   rule), and `tvjp_play_stop` closes Chrome and frees the handle.
+//!   A session must be used from one thread at a time.
 //! - 1seg channels cannot be played from here: 1seg playback needs
 //!   the GUI (receiver + decoder). `tvjp_play_start` on a 1seg id
 //!   fails with an explanatory error; use the GUI or
@@ -209,6 +212,35 @@ pub extern "C" fn tvjp_chromedriver() -> *mut c_char {
     })
 }
 
+/// The browser the selenium-chrome backend would use, as JSON:
+/// `{"ok": true, "browser": "Google Chrome", "version": "143.0...",
+/// "path": "...", "widevine": true}`. `browser` is "Google Chrome"
+/// or "Chromium" (from the binary name); `widevine` says whether
+/// DRM services (TVer / ABEMA / NHK ONE) can play. No browser, or
+/// an unreadable version, is `{"ok": false, "error": ...}`.
+#[no_mangle]
+pub extern "C" fn tvjp_chrome_version() -> *mut c_char {
+    guard_json(|| {
+        let Some(bin) = crate::chrome::browser_binary() else {
+            return return_error("no Chrome/Chromium browser found");
+        };
+        let Some(version) = crate::chrome::chrome_version() else {
+            return return_error("cannot read the browser version");
+        };
+        let browser = match bin.kind {
+            crate::chrome::BrowserKind::Chrome => "Google Chrome",
+            crate::chrome::BrowserKind::Chromium => "Chromium",
+        };
+        return_json(json!({
+            "ok": true,
+            "browser": browser,
+            "version": version,
+            "path": bin.path,
+            "widevine": bin.kind.has_widevine(),
+        }))
+    })
+}
+
 /// Refresh the auto-updated channel sections (the GUI's
 /// 「チャンネル更新」 button): headless Chrome fetches ABEMA /
 /// Rチャンネル / TVer / TBS FREE and rewrites `channels.toml`.
@@ -226,6 +258,115 @@ pub extern "C" fn tvjp_refresh(channels_path: *const c_char) -> *mut c_char {
                 return_json(json!({ "ok": true, "summary": summary }))
             }
             RefreshResult::Failed { error } => return_error(&error),
+        }
+    })
+}
+
+/// The known genres, in the GUI's radio-button order
+/// (`config::GENRES`): `{"ok": true, "genres": ["総合", ...]}`.
+/// Channels without a genre fall under "総合".
+#[no_mangle]
+pub extern "C" fn tvjp_genres() -> *mut c_char {
+    guard_json(|| return_json(json!({ "ok": true, "genres": crate::config::GENRES })))
+}
+
+/// One channel by id, as JSON: `{"ok": true, "kind": "1seg",
+/// "channel": {"id", "name", "freq_mhz", "genre"}}` or
+/// `{"ok": true, "kind": "web", "channel": {"id", "name", "url",
+/// "backend", "genre", ...}}`. `channels_path` is NULL for the
+/// usual search. An unknown id is `{"ok": false, "error": ...}`.
+#[no_mangle]
+pub extern "C" fn tvjp_channel(
+    channel_id: *const c_char,
+    channels_path: *const c_char,
+) -> *mut c_char {
+    guard_json(|| {
+        let Some(id) = arg_str(channel_id).filter(|s| !s.is_empty()) else {
+            return return_error("channel id is required");
+        };
+        let Some(path) = resolve_config_path(channels_path) else {
+            return return_error("channels.toml not found (use --channels)");
+        };
+        let cfg = match Config::load(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                return return_error(&format!("cannot load {}: {e:#}", path.display()));
+            }
+        };
+        if let Some(ch) = cfg.channel(id) {
+            return_json(json!({ "ok": true, "kind": "1seg", "channel": ch }))
+        } else if let Some(w) = cfg.web_channel(id) {
+            return_json(json!({ "ok": true, "kind": "web", "channel": w }))
+        } else {
+            return_error(&format!("unknown channel id: {id}"))
+        }
+    })
+}
+
+/// The tuner / playback settings from `channels.toml` as JSON:
+/// `{"ok": true, "path": "...", "freq_correction_ppm": -75.0,
+/// "guard_interval": 0.125, "hwaccel": null, "audio_delay_ms": null,
+/// "audio_mode": null}`. `channels_path` is NULL for the usual
+/// search. (`tvjp_diagnostics` reports the same settings under
+/// `channels.settings`; this is the lightweight read for API users.)
+#[no_mangle]
+pub extern "C" fn tvjp_config(channels_path: *const c_char) -> *mut c_char {
+    guard_json(|| {
+        let Some(path) = resolve_config_path(channels_path) else {
+            return return_error("channels.toml not found (use --channels)");
+        };
+        match Config::load(&path) {
+            Ok(cfg) => return_json(json!({
+                "ok": true,
+                "path": path.to_string_lossy(),
+                "freq_correction_ppm": cfg.freq_correction_ppm,
+                "guard_interval": cfg.guard_interval,
+                "hwaccel": cfg.hwaccel,
+                "audio_delay_ms": cfg.audio_delay_ms,
+                "audio_mode": cfg.audio_mode,
+            })),
+            Err(e) => return_error(&format!("cannot load {}: {e:#}", path.display())),
+        }
+    })
+}
+
+/// Set the 1seg audio mode ("stereo", "main", or "sub") — the same
+/// setting as the GUI's 「音声: 主音声 / 副音声 / ステレオ」
+/// buttons, written back to `channels.toml` with
+/// `Config::save_audio_mode` (comments and other lines preserved).
+/// With an explicit `channels_path` that file is written; with NULL
+/// the writable config is used (the system default is copied to the
+/// user's copy first, as the GUI does on startup). Returns
+/// `{"ok": true, "audio_mode": "main", "path": "..."}`.
+/// An unknown mode, or an unwritable file, is an error JSON.
+#[no_mangle]
+pub extern "C" fn tvjp_set_audio_mode(
+    mode: *const c_char,
+    channels_path: *const c_char,
+) -> *mut c_char {
+    guard_json(|| {
+        let Some(m) = arg_str(mode).filter(|s| !s.is_empty()) else {
+            return return_error("audio mode is required (stereo, main, or sub)");
+        };
+        let Some(parsed) = crate::audio::AudioMode::from_str(m) else {
+            return return_error("unknown audio mode (stereo, main, or sub)");
+        };
+        let path = match arg_str(channels_path).filter(|s| !s.is_empty()) {
+            Some(p) => PathBuf::from(p),
+            None => {
+                let Some(found) = Config::find_config(None) else {
+                    return return_error("channels.toml not found (use --channels)");
+                };
+                Config::writable_config(&found)
+            }
+        };
+        match Config::save_audio_mode(&path, parsed) {
+            Ok(()) => return_json(json!({
+                "ok": true,
+                "audio_mode": parsed.as_str(),
+                "path": path.to_string_lossy(),
+            })),
+            Err(e) => return_error(&format!("cannot save audio mode: {e:#}")),
         }
     })
 }
@@ -397,6 +538,209 @@ pub extern "C" fn tvjp_play_stop(session: *mut TvjpSession) {
     let _ = std::fs::remove_dir_all(&boxed.profile_dir);
 }
 
+/// State of the page's main `<video>` (the player driver's
+/// selection rule: the largest video over 100x100 px), as JSON:
+/// `{"ok": true, "exists": true, "paused", "muted", "volume",
+/// "current_time", "duration", "ready_state", "width", "height"}`.
+/// No video yet (still loading) is `{"ok": true, "exists": false}`.
+const VIDEO_STATE_JS: &str = r#"return (() => {
+  const vs = Array.from(document.querySelectorAll('video')).filter(v => {
+    const r = v.getBoundingClientRect();
+    return r.width > 100 && r.height > 100;
+  });
+  if (!vs.length) return {exists: false};
+  vs.sort((a, b) => {
+    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+    return (rb.width * rb.height) - (ra.width * ra.height);
+  });
+  const v = vs[0];
+  const r = v.getBoundingClientRect();
+  return {exists: true, paused: v.paused, muted: v.muted, volume: v.volume,
+    currentTime: v.currentTime, duration: v.duration,
+    readyState: v.readyState, width: r.width, height: r.height};
+})()"#;
+
+/// The video-state script with a synchronous action run on the main
+/// video first (e.g. `v.pause();`). String substitution, not
+/// format! (the JS braces would need escaping in a format string).
+fn video_action_js(action: &str) -> String {
+    VIDEO_STATE_JS.replacen(
+        "const v = vs[0];",
+        &format!("const v = vs[0];\n  {action}"),
+        1,
+    )
+}
+
+/// `v.play()` is a Promise: report the state only once it settles
+/// (resolved = playing, rejected = the player refused, e.g. TVer's
+/// `play()` abort). Runs via `execute_async`, so the last argument
+/// is the callback (same convention as the EME check).
+const VIDEO_RESUME_JS: &str = r#"(() => {
+  const done = arguments[arguments.length - 1];
+  const state = () => {
+    const vs = Array.from(document.querySelectorAll('video')).filter(v => {
+      const r = v.getBoundingClientRect();
+      return r.width > 100 && r.height > 100;
+    });
+    if (!vs.length) return {exists: false};
+    vs.sort((a, b) => {
+      const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+      return (rb.width * rb.height) - (ra.width * ra.height);
+    });
+    const v = vs[0];
+    const r = v.getBoundingClientRect();
+    return {exists: true, paused: v.paused, muted: v.muted, volume: v.volume,
+      currentTime: v.currentTime, duration: v.duration,
+      readyState: v.readyState, width: r.width, height: r.height};
+  };
+  const vs = Array.from(document.querySelectorAll('video')).filter(v => {
+    const r = v.getBoundingClientRect();
+    return r.width > 100 && r.height > 100;
+  });
+  if (!vs.length) { done({exists: false}); return; }
+  vs.sort((a, b) => {
+    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+    return (rb.width * rb.height) - (ra.width * ra.height);
+  });
+  const v = vs[0];
+  const p = v.play();
+  if (p && p.then) { p.then(() => done(state())).catch(() => done(state())); }
+  else { done(state()); }
+})()"#;
+
+/// Run `script` in the session's page and wrap the value in the
+/// `{"ok": true, "video": ...}` shape. NULL / closed sessions and
+/// pages with no main video are error JSONs (except
+/// `tvjp_play_video`, which reports `exists: false` instead).
+fn play_video_json(session: *const TvjpSession, script: &str, async_script: bool) -> *mut c_char {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return return_error("null session");
+    };
+    let guard = s.backend.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(b) = guard.as_ref() else {
+        return return_error("session is closed");
+    };
+    let timeout = Duration::from_secs(30);
+    let result = if async_script {
+        b.eval_async(script, timeout)
+    } else {
+        b.eval(script, timeout)
+    };
+    match result {
+        Ok(v) => {
+            if v.get("exists").and_then(|x| x.as_bool()) == Some(false) {
+                return_error("no video on this page yet")
+            } else {
+                return_json(json!({ "ok": true, "video": v }))
+            }
+        }
+        Err(e) => return_error(&format!("{e:#}")),
+    }
+}
+
+/// The main `<video>` state (see `VIDEO_STATE_JS`). A NULL or
+/// closed session is an error; a page with no video yet returns
+/// `{"ok": true, "exists": false}` (poll until the player mounts).
+#[no_mangle]
+pub extern "C" fn tvjp_play_video(session: *const TvjpSession) -> *mut c_char {
+    guard_json(|| {
+        let Some(s) = (unsafe { session.as_ref() }) else {
+            return return_error("null session");
+        };
+        let guard = s.backend.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = guard.as_ref() else {
+            return return_error("session is closed");
+        };
+        match b.eval(VIDEO_STATE_JS, Duration::from_secs(30)) {
+            Ok(v) => return_json(json!({ "ok": true, "video": v })),
+            Err(e) => return_error(&format!("{e:#}")),
+        }
+    })
+}
+
+/// Pause the main video (`v.pause()` on the `<video>` element).
+/// Returns the video state afterwards (`{"ok": true, "video":
+/// {..., "paused": true}}`). No video yet is an error JSON.
+#[no_mangle]
+pub extern "C" fn tvjp_play_pause(session: *const TvjpSession) -> *mut c_char {
+    guard_json(|| play_video_json(session, &video_action_js("v.pause();"), false))
+}
+
+/// Resume the main video (`v.play()`). Returns the video state
+/// once the play promise settles. Some players refuse a bare
+/// `play()` (TVer aborts it): then the returned state still says
+/// `"paused": true` — the caller checks that instead of assuming
+/// success. No video yet is an error JSON.
+#[no_mangle]
+pub extern "C" fn tvjp_play_resume(session: *const TvjpSession) -> *mut c_char {
+    guard_json(|| play_video_json(session, VIDEO_RESUME_JS, true))
+}
+
+/// Mute (`muted = true`) or unmute (`muted = false`) the main
+/// video. Returns the video state afterwards, with the *actual*
+/// `muted` value: a player can re-apply its own muted state
+/// (the driver notes this for Twitch), so the caller checks the
+/// returned state instead of assuming the request stuck.
+/// No video yet is an error JSON.
+#[no_mangle]
+pub extern "C" fn tvjp_play_mute(session: *const TvjpSession, muted: bool) -> *mut c_char {
+    guard_json(|| {
+        play_video_json(
+            session,
+            &video_action_js(&format!("v.muted = {muted};")),
+            false,
+        )
+    })
+}
+
+/// Set the main video's volume (0.0–1.0, clamped; a non-finite
+/// value is an error). Returns the video state afterwards, with
+/// the *actual* `volume`. No video yet is an error JSON.
+#[no_mangle]
+pub extern "C" fn tvjp_play_volume(session: *const TvjpSession, volume: f64) -> *mut c_char {
+    guard_json(|| {
+        if !volume.is_finite() {
+            return return_error("volume must be a finite number (0.0-1.0)");
+        }
+        let clamped = volume.clamp(0.0, 1.0);
+        play_video_json(
+            session,
+            &video_action_js(&format!("v.volume = {clamped};")),
+            false,
+        )
+    })
+}
+
+/// Click the first `<video>` element (Selenium element click, the
+/// same `ChromeBackend::click_video` the DRM tests use): the click
+/// goes to the video element itself. Returns
+/// `{"ok": true, "clicked": true}` when a video was found and
+/// clicked, `{"ok": true, "clicked": false}` when there is no
+/// video. When another element covers the video's centre (an
+/// overlay / tutorial modal), WebDriver refuses with an "element
+/// click intercepted" error instead — this is different from the
+/// player driver's coordinate mouse click (`drv_click_video_center`,
+/// which clicks whatever is topmost at the centre). Times out
+/// after 30 s. Note: on most players a click on the video toggles
+/// play/pause, so check `tvjp_play_video` afterwards if the play
+/// state matters.
+#[no_mangle]
+pub extern "C" fn tvjp_play_click_video(session: *const TvjpSession) -> *mut c_char {
+    guard_json(|| {
+        let Some(s) = (unsafe { session.as_ref() }) else {
+            return return_error("null session");
+        };
+        let guard = s.backend.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = guard.as_ref() else {
+            return return_error("session is closed");
+        };
+        match b.click_video(Duration::from_secs(30)) {
+            Ok(clicked) => return_json(json!({ "ok": true, "clicked": clicked })),
+            Err(e) => return_error(&format!("{e:#}")),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,5 +818,102 @@ mod tests {
         let v = json_str(tvjp_play_eval(std::ptr::null(), js.as_ptr()));
         assert_eq!(v["ok"], false, "{v}");
         tvjp_play_stop(std::ptr::null_mut());
+    }
+
+    #[test]
+    fn genres_lists_eleven_genres_in_gui_order() {
+        let v = json_str(tvjp_genres());
+        assert_eq!(v["ok"], true, "{v}");
+        let genres = v["genres"].as_array().unwrap();
+        assert_eq!(genres.len(), 11, "{v}");
+        assert_eq!(genres[0], "総合", "{v}");
+        assert!(genres.iter().any(|g| g == "年齢制限"), "{v}");
+    }
+
+    #[test]
+    fn channel_returns_one_channel_by_id() {
+        let id = CString::new("ch27").unwrap();
+        let v = json_str(tvjp_channel(id.as_ptr(), std::ptr::null()));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["kind"], "1seg", "{v}");
+        assert_eq!(v["channel"]["id"], "ch27", "{v}");
+        let id = CString::new("nhkone").unwrap();
+        let v = json_str(tvjp_channel(id.as_ptr(), std::ptr::null()));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["kind"], "web", "{v}");
+        assert_eq!(v["channel"]["id"], "nhkone", "{v}");
+        let id = CString::new("no-such-channel").unwrap();
+        let v = json_str(tvjp_channel(id.as_ptr(), std::ptr::null()));
+        assert_eq!(v["ok"], false, "{v}");
+        let v = json_str(tvjp_channel(std::ptr::null(), std::ptr::null()));
+        assert_eq!(v["ok"], false, "{v}");
+    }
+
+    #[test]
+    fn config_reports_settings() {
+        let v = json_str(tvjp_config(std::ptr::null()));
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(v["freq_correction_ppm"].is_number(), "{v}");
+        assert!(v["guard_interval"].is_number(), "{v}");
+        assert!(v["audio_mode"].is_null() || v["audio_mode"].is_string(), "{v}");
+    }
+
+    #[test]
+    fn set_audio_mode_round_trips_on_a_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "tvjp-ffi-audio-mode-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("channels.toml");
+        std::fs::write(&path, "hwaccel = \"none\"\n[[channel]]\nid = \"ch27\"\nname = \"ch27\"\nfreq_mhz = 557.142857\n")
+            .unwrap();
+        let path_c = CString::new(path.to_string_lossy().into_owned()).unwrap();
+        let mode = CString::new("main").unwrap();
+        let v = json_str(tvjp_set_audio_mode(mode.as_ptr(), path_c.as_ptr()));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["audio_mode"], "main", "{v}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("audio_mode = \"main\""), "{text}");
+        // The written file still loads, and reports the new mode.
+        let v = json_str(tvjp_config(path_c.as_ptr()));
+        assert_eq!(v["audio_mode"], "main", "{v}");
+        let mode = CString::new("bogus").unwrap();
+        let v = json_str(tvjp_set_audio_mode(mode.as_ptr(), path_c.as_ptr()));
+        assert_eq!(v["ok"], false, "{v}");
+        let v = json_str(tvjp_set_audio_mode(std::ptr::null(), path_c.as_ptr()));
+        assert_eq!(v["ok"], false, "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chrome_version_reports_browser_when_present() {
+        let v = json_str(tvjp_chrome_version());
+        // This machine has Google Chrome; on a machine without a
+        // browser the error JSON is the expected result instead.
+        if v["ok"] == true {
+            assert!(v["browser"].is_string(), "{v}");
+            assert!(v["version"].is_string(), "{v}");
+            assert!(v["widevine"].is_boolean(), "{v}");
+        } else {
+            assert!(v["error"].is_string(), "{v}");
+        }
+    }
+
+    #[test]
+    fn play_video_controls_reject_null_session() {
+        let v = json_str(tvjp_play_video(std::ptr::null()));
+        assert_eq!(v["ok"], false, "{v}");
+        let v = json_str(tvjp_play_pause(std::ptr::null()));
+        assert_eq!(v["ok"], false, "{v}");
+        let v = json_str(tvjp_play_resume(std::ptr::null()));
+        assert_eq!(v["ok"], false, "{v}");
+        let v = json_str(tvjp_play_mute(std::ptr::null(), true));
+        assert_eq!(v["ok"], false, "{v}");
+        let v = json_str(tvjp_play_volume(std::ptr::null(), 0.5));
+        assert_eq!(v["ok"], false, "{v}");
+        let v = json_str(tvjp_play_click_video(std::ptr::null()));
+        assert_eq!(v["ok"], false, "{v}");
     }
 }

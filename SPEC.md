@@ -1440,6 +1440,87 @@ with tv.play("abema-news") as s:
 chromedriver、未知 id / 1seg id の拒否を確認する。`--play <id>` を
 付けるとヘッドレス再生まで確認する (URL への遷移と `<video>` の状態)。
 
+### Python API の拡充 (項目1、2026-12-24)
+
+項目3の 13 関数に 11 関数を追加した (計 24 関数)。流儀は項目3
+と同じ: JSON 境界、パニックは FFI 境界で捕捉、失敗は
+`{"ok": false, "error": "..."}`。
+
+- `tvjp_genres()` — 既知のジャンル 11 件を GUI のラジオボタン順
+  で返す (`config::GENRES`)。`{"ok": true, "genres": [...]}`。
+- `tvjp_channel(channel_id, channels_path)` — 1 チャンネルを ID
+  指定で取得する。`{"ok": true, "kind": "1seg" | "web",
+  "channel": {...}}`。未知の id はエラー。
+- `tvjp_config(channels_path)` — `channels.toml` の設定
+  (`freq_correction_ppm` / `guard_interval` / `hwaccel` /
+  `audio_delay_ms` / `audio_mode`) を読む。`tvjp_diagnostics` の
+  `channels.settings` と同じ内容の軽量な読み取り。
+- `tvjp_set_audio_mode(mode, channels_path)` — 1seg の音声モード
+  (`stereo` / `main` / `sub`) を設定する。GUI の
+  「音声: 主音声 / 副音声 / ステレオ」ボタンと同じ設定で、
+  `Config::save_audio_mode` で `channels.toml` に書き戻す
+  (コメントや他の行は保持)。`channels_path` を指定すればその
+  ファイルに書き、NULL なら GUI と同じ書き込み先
+  (`writable_config`: システム既定ならユーザーのコピーへ)
+  を使う。未知のモードはエラー。
+  `{"ok": true, "audio_mode": "main", "path": "..."}` を返す。
+- `tvjp_chrome_version()` — selenium-chrome バックエンドが使う
+  ブラウザ (`browser`: "Google Chrome" / "Chromium"、
+  `version`、`path`、`widevine`: DRM 可否)。
+- `tvjp_play_video(session)` — ページのメイン `<video>` の状態
+  (`exists` / `paused` / `muted` / `volume` / `current_time` /
+  `duration` / `ready_state` / `width` / `height`)。選択規則は
+  プレイヤー駆動と同じ (100x100px 超で最大の video)。まだ
+  video が無いときは `{"ok": true, "video": {"exists": false}}`
+  (マウントされるまでポーリングする)。
+- `tvjp_play_pause(session)` — メイン video を一時停止する
+  (`v.pause()`)。実行後の video 状態を返す。
+- `tvjp_play_resume(session)` — メイン video を再開する
+  (`v.play()`)。`play()` は Promise のため `execute_async` で
+  解決・拒否を待ってから状態を返す。`play()` を拒否する
+  プレイヤー (TVer が `play()` を abort する) では返された状態
+  が `"paused": true` のままになる — 呼び出し側は返値を
+  確認すること (成功を仮定しない)。
+- `tvjp_play_mute(session, muted)` — メイン video のミュート /
+  ミュート解除 (`v.muted = ...`)。実行後の *実際の* `muted`
+  を返す: プレイヤーが自分の muted 状態を再適用することが
+  ある (Twitch について駆動側の注記がある) ため、呼び出し側は
+  返値を確認すること。
+- `tvjp_play_volume(session, volume)` — メイン video の音量
+  (0.0–1.0、範囲外はクランプ、非有限値はエラー)。実行後の
+  *実際の* `volume` を返す。
+- `tvjp_play_click_video(session)` — 最初の `<video>` 要素を
+  Selenium の element click でクリックする (DRM テストと同じ
+  `ChromeBackend::click_video`、30 秒でタイムアウト)。
+  `{"ok": true, "clicked": true | false}`。他の要素が動画の
+  中心を覆っていると "element click intercepted" のエラーに
+  なる (プレイヤー駆動の座標指定マウスクリック
+  `drv_click_video_center` とは別物で、そちらは最前面の要素を
+  クリックする)。ほとんどのプレイヤーでは動画のクリックが
+  再生 / 一時停止のトグルになるため、再生状態が問題なら後で
+  `tvjp_play_video` で確認すること。
+
+Python 側は `Tvjp.genres()` / `channel(id)` / `config()` /
+`set_audio_mode(mode)` / `chrome_version()` と、
+`Session.video()` / `pause()` / `resume()` / `mute(muted=True)` /
+`volume(level)` / `click_video()` を追加した。
+`check_api.py` も拡張した (ジャンル、ID 指定取得、設定の読み取り、
+一時ファイルでの音声モード往復、Chrome バージョン、
+`--play` 時のセッション制御)。
+
+追加しなかったもの (アプリに無いか、土台が無いため):
+
+- 全画面の API: ヘッドレス再生では表示が無いため無意味
+  (駆動の CSS 塗りつぶしは表示タイル用)。GUI の全画面は
+  タイル側の操作。
+- チャンネル更新の進捗・状態: `run_refresh` は同期関数で進捗の
+  フックが無い。進捗を出すには refresh.rs の分割が必要で、
+  今回は見送った (非同期 refresh は今後の課題)。
+- 1seg の再生・受信状態: 1seg 再生は GUI の受信 + 復号が
+  必要で、Python API からはできない (項目3と同じ制限)。
+  1seg プレイヤー自体の有無は `tvjp_diagnostics` の
+  `backends.ffmpeg_player_lib` / `rx1seg` で分かる。
+
 ### 検証記録 (2026-12-24)
 
 - `cargo build --workspace --release` 成功 (既定・wayland あり)。
