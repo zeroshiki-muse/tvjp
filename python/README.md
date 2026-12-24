@@ -8,7 +8,7 @@ This package is the Python API for tvjp. It is a pure-Python wrapper that calls 
 pip install tvjp
 ```
 
-This installs the 0.7.0 manylinux wheel published on PyPI. The wheel ships a prebuilt `libtvjp.so`, so no compilation is needed at install time.
+This installs the 0.7.1 manylinux wheel published on PyPI. The wheel ships a prebuilt `libtvjp.so`, so no compilation is needed at install time.
 
 Requirements: Python >= 3.9, Linux x86_64, glibc 2.28+. Web playback requires Google Chrome; chromedriver is downloaded automatically on first use. Watching 1seg additionally requires FFmpeg and rx1seg (gr-isdbt-jp). None of these are included in the wheel.
 
@@ -16,7 +16,7 @@ Requirements: Python >= 3.9, Linux x86_64, glibc 2.28+. Web playback requires Go
 from tvjp import Tvjp
 
 tv = Tvjp()
-print(tv.version())        # {"version": "0.7.0", ...}
+print(tv.version())        # {"version": "0.7.1", ...}
 print(tv.channels())       # 1seg + web channel list
 print(tv.diagnostics())    # same content as tvjp --diagnostics
 with tv.play("abema-news") as s:
@@ -40,7 +40,7 @@ tvjp は、ワンセグ放送とインターネットTV・ライブ配信を同�
 pip install tvjp
 ```
 
-PyPI に公開されている 0.7.0 の manylinux wheel がインストールされます。wheel には事前にビルドされた `libtvjp.so` が入っており、インストール時のコンパイルは不要です。
+PyPI に公開されている 0.7.1 の manylinux wheel がインストールされます。wheel には事前にビルドされた `libtvjp.so` が入っており、インストール時のコンパイルは不要です。
 
 要件: Python >=3.9、Linux x86_64、glibc 2.28+。Web 再生には Google Chrome が必要で、chromedriver は初回利用時に自動でダウンロードされます。1seg 視聴には FFmpeg と rx1seg (gr-isdbt-jp) が別途必要です。いずれも wheel には含まれません。
 
@@ -48,7 +48,7 @@ PyPI に公開されている 0.7.0 の manylinux wheel がインストールさ
 from tvjp import Tvjp
 
 tv = Tvjp()
-print(tv.version())        # {"version": "0.7.0", ...}
+print(tv.version())        # {"version": "0.7.1", ...}
 print(tv.channels())       # 1seg + Web チャンネル一覧
 print(tv.diagnostics())    # tvjp --diagnostics と同じ内容
 with tv.play("abema-news") as s:

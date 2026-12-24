@@ -26,10 +26,10 @@ TBS FREE、ニコニコ生放送、Twitch などの Web チャンネルも同じ
 ### deb パッケージで入れる（GUIアプリ本体・推奨）
 
 GitHub のリリースページ (https://github.com/zeroshiki-muse/tvjp/releases)
-から `tvjp_0.7.0-1_amd64.deb` をダウンロードして:
+から `tvjp_0.7.1-1_amd64.deb` をダウンロードして:
 
 ```sh
-sudo dpkg -i tvjp_0.7.0-1_amd64.deb
+sudo dpkg -i tvjp_0.7.1-1_amd64.deb
 ```
 
 deb は次を入れます: バイナリ (`/usr/bin/tvjp`、旧名 `tv-viewer` は

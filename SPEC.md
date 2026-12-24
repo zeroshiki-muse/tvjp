@@ -128,7 +128,7 @@ make uninstall   # PREFIX/DESTDIR を指定した場合は同じものを付け�
 ## deb パッケージ
 
 `scripts/build-deb.sh` でバイナリ deb を組み立てる
-(`tvjp_0.7.0-1_amd64.deb` と `tvjp-debug_0.7.0-1_all.deb` を `deb/` に作る。
+(`tvjp_0.7.1-1_amd64.deb` と `tvjp-debug_0.7.1-1_all.deb` を `deb/` に作る。
 deb ファイルは git 管理外)。PPA 向けのソースパッケージではなく、
 シンプルなバイナリ deb である。Rust の依存関係 (thirtyfour、eframe、
 tokio など) はビルド時に cargo が解決してバイナリに組み込むため、
@@ -137,8 +137,8 @@ deb 化では個別のパッケージ化は不要。PPA をやることになっ
 
 リリースの手順（バージョンバンプ、タグ打ち、GitHub Actions でのビルドと公開、失敗時の復旧）は [RELEASE.md](RELEASE.md) を参照。
 
-- バージョン: Cargo.toml のバージョン (0.7.0) に Debian リビジョン -1
-  を付けたもの (0.7.0-1)。スクリプトが Cargo.toml から読む。
+- バージョン: Cargo.toml のバージョン (0.7.1) に Debian リビジョン -1
+  を付けたもの (0.7.1-1)。スクリプトが Cargo.toml から読む。
   0.2.0 系列では -1 から -4 まで上がった (-2 は chromedriver の同梱、
   -3 は chromedriver のバージョン照合とダウンロードフォールバック、
   -4 は chromedriver がない場合のエラーメッセージ改善)。
@@ -1649,7 +1649,7 @@ C ABI + ctypes を採用した。理由:
 from tvjp import Tvjp
 
 tv = Tvjp()
-print(tv.version())          # {"version": "0.7.0", ...}
+print(tv.version())          # {"version": "0.7.1", ...}
 ch = tv.channels()           # {"total_1seg": 9, "total_web": 141, ...}
 print(tv.diagnostics())      # --diagnostics と同じ内容
 print(tv.refresh())          # チャンネル更新 (遅い)
