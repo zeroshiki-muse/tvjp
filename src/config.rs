@@ -169,6 +169,80 @@ pub const GENRES: &[&str] = &[
     "年齢制限",
 ];
 
+/// Region priority for ordering channels within a genre:
+/// 0 = domestic (Japan), 1 = overseas (other than Asia/Korea/
+/// China/English), 2 = Asia, 3 = Korea, 4 = China, 5 = English
+/// (last). Keywords are from the actual channel names
+/// ("海外ドラマ映画", "アジアドラマ", "韓国ドラマ", "中国ドラマ",
+/// "[英語]ユーロニュース"). A "K" prefix ("K WORLD", "K-POP") is
+/// Korea (K-POP, K-drama). "英語" wins over the other keywords so
+/// an English channel always sorts last.
+pub(crate) fn region_order(name: &str) -> u8 {
+    // "K" as a prefix (K-POP, K-drama): e.g. "K WORLD". Only at the
+    // start of the name, so a "K" inside another word does not match.
+    if name.contains("英語") {
+        5
+    } else if name.contains('韓') || name.starts_with("K ") || name.starts_with("K-") {
+        3
+    } else if name.contains("中国") || name.contains("華流") {
+        4
+    } else if name.contains("アジア") {
+        2
+    } else if name.contains("海外") {
+        1
+    } else {
+        0
+    }
+}
+
+/// One entry of a genre's channel list, in the order the GUI shows
+/// it (see `Config::channels_in_genre`): 1seg channels first, then
+/// web channels, each region-sorted. Shared by the GUI's next /
+/// previous channel (`ViewerApp::play_next_channel`) and the
+/// headless session's next / previous (`tvjp_play_next`), so both
+/// walk the same list.
+#[derive(Debug, Clone, Copy)]
+pub enum GenreChannel<'a> {
+    Seg(&'a Channel),
+    Web(&'a WebChannel),
+}
+
+impl<'a> GenreChannel<'a> {
+    /// Channel id (`ch27`, `abema-news`, ...).
+    pub fn id(&self) -> &str {
+        match self {
+            GenreChannel::Seg(c) => &c.id,
+            GenreChannel::Web(w) => &w.id,
+        }
+    }
+
+    /// Channel name (for the region sort and for display).
+    pub fn name(&self) -> &str {
+        match self {
+            GenreChannel::Seg(c) => &c.name,
+            GenreChannel::Web(w) => &w.name,
+        }
+    }
+
+    /// Genre of this channel ("総合" when unassigned).
+    pub fn genre(&self) -> &str {
+        match self {
+            GenreChannel::Seg(c) => c.genre(),
+            GenreChannel::Web(w) => w.genre(),
+        }
+    }
+
+    /// True when a headless session can play this entry: a web
+    /// channel on the selenium-chrome backend. 1seg needs the GUI
+    /// receiver + decoder, and CEF / Servo have no headless session.
+    pub fn is_headless_playable(&self) -> bool {
+        match self {
+            GenreChannel::Web(w) => w.backend() == "selenium-chrome",
+            GenreChannel::Seg(_) => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
     #[serde(default = "default_ppm")]
@@ -329,6 +403,54 @@ impl Config {
 
     pub fn web_channel(&self, id: &str) -> Option<&WebChannel> {
         self.web.iter().find(|w| w.id == id)
+    }
+
+    /// Channels of one genre, in the order the GUI lists them:
+    /// 1seg channels first (region-sorted), then web channels
+    /// (region-sorted). The sort is stable, so channels in the
+    /// same region keep their channels.toml order. This is the
+    /// list next / previous channel walks.
+    pub fn channels_in_genre(&self, genre: &str) -> Vec<GenreChannel<'_>> {
+        let mut seg: Vec<GenreChannel<'_>> = self
+            .channel
+            .iter()
+            .filter(|c| c.genre() == genre)
+            .map(GenreChannel::Seg)
+            .collect();
+        seg.sort_by_key(|c| region_order(c.name()));
+        let mut web: Vec<GenreChannel<'_>> = self
+            .web
+            .iter()
+            .filter(|w| w.genre() == genre)
+            .map(GenreChannel::Web)
+            .collect();
+        web.sort_by_key(|c| region_order(c.name()));
+        seg.extend(web);
+        seg
+    }
+
+    /// The channel after (`forward = true`) or before
+    /// (`forward = false`) `current_id` inside its own genre,
+    /// wrapping around at the ends. `None` when the id is unknown.
+    /// A one-channel genre wraps to itself.
+    pub fn neighbour_channel(
+        &self,
+        current_id: &str,
+        forward: bool,
+    ) -> Option<GenreChannel<'_>> {
+        let genre = self
+            .channel(current_id)
+            .map(|c| c.genre().to_string())
+            .or_else(|| self.web_channel(current_id).map(|w| w.genre().to_string()))?;
+        let list = self.channels_in_genre(&genre);
+        let pos = list.iter().position(|c| c.id() == current_id)?;
+        let n = list.len();
+        let next = if forward {
+            (pos + 1) % n
+        } else {
+            (pos + n - 1) % n
+        };
+        list.get(next).copied()
     }
 
     /// Frequency to request from the tuner, in Hz, with the ppm correction.
@@ -526,5 +648,163 @@ mod tests {
         let out = Config::writable_config_in(&system, Some(&s.home()), &system);
         assert_eq!(out, system);
         assert!(!s.home().join("tvjp").join("channels.toml").exists());
+    }
+
+    #[test]
+    fn region_order_domestic_overseas_asia_korea_china_english() {
+        // Domestic first.
+        assert_eq!(region_order("国内"), 0);
+        assert_eq!(region_order("映画"), 0);
+        assert_eq!(region_order("ABEMA"), 0);
+        // Overseas (other than Asia/Korea/China/English) second.
+        assert_eq!(region_order("海外映画"), 1);
+        // Asia third (after overseas, before Korea).
+        assert_eq!(region_order("アジアドラマ"), 2);
+        // Korea fourth.
+        assert_eq!(region_order("韓国"), 3);
+        assert_eq!(region_order("韓国ラブコメディ"), 3);
+        assert_eq!(region_order("韓流ドラマ"), 3);
+        // China fifth.
+        assert_eq!(region_order("中国"), 4);
+        assert_eq!(region_order("華流ドラマ"), 4);
+        // English last.
+        assert_eq!(region_order("[英語]ユーロニュース"), 5);
+        assert_eq!(region_order("[英語]Reuters 60"), 5);
+        // "K" as a prefix is Korea (K-POP, K-drama).
+        assert_eq!(region_order("K WORLD"), 3);
+        assert_eq!(region_order("K-POP"), 3);
+        // "K" inside a word is not a prefix: domestic.
+        assert_eq!(region_order("AKB"), 0);
+        // Full ordering: domestic < overseas < Asia < Korea < China
+        // < English.
+        let mut names = vec![
+            "[英語]Reuters 60",
+            "中国",
+            "韓国",
+            "アジアドラマ",
+            "海外映画",
+            "国内",
+        ];
+        names.sort_by_key(|n| region_order(n));
+        assert_eq!(
+            names,
+            vec![
+                "国内",
+                "海外映画",
+                "アジアドラマ",
+                "韓国",
+                "中国",
+                "[英語]Reuters 60"
+            ]
+        );
+    }
+
+    fn neighbour_test_config() -> Config {
+        Config {
+            freq_correction_ppm: -75.0,
+            guard_interval: 0.125,
+            hwaccel: None,
+            audio_delay_ms: None,
+            audio_mode: None,
+            channel: vec![
+                Channel {
+                    id: "ch18".to_string(),
+                    name: "ch18".to_string(),
+                    freq_mhz: 473.142857,
+                    genre: None,
+                },
+                Channel {
+                    id: "ch27".to_string(),
+                    name: "ch27".to_string(),
+                    freq_mhz: 557.142857,
+                    genre: None,
+                },
+            ],
+            web: vec![
+                WebChannel {
+                    id: "abema-news".to_string(),
+                    name: "ABEMA NEWS".to_string(),
+                    url: "https://abema.tv/now-on-air/abema-news".to_string(),
+                    user_agent: None,
+                    backend: Some("selenium-chrome".to_string()),
+                    genre: None,
+                    click_css: None,
+                },
+                WebChannel {
+                    id: "nhkone".to_string(),
+                    name: "NHK ONE".to_string(),
+                    url: "https://plus.nhk.jp/".to_string(),
+                    user_agent: None,
+                    backend: Some("selenium-chrome".to_string()),
+                    genre: None,
+                    click_css: None,
+                },
+                WebChannel {
+                    id: "rchannel-47".to_string(),
+                    name: "日テレNEWS".to_string(),
+                    url: "https://channel.rakuten.co.jp/tv?channel=47".to_string(),
+                    user_agent: None,
+                    backend: Some("selenium-chrome".to_string()),
+                    genre: Some("ニュース".to_string()),
+                    click_css: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn neighbour_channel_walks_genre_list_and_wraps() {
+        let cfg = neighbour_test_config();
+        // Genre list for 総合: 1seg first, then web (region order;
+        // all of these names are domestic, so toml order is kept).
+        let list = cfg.channels_in_genre("総合");
+        let ids: Vec<&str> = list.iter().map(|c| c.id()).collect();
+        assert_eq!(ids, vec!["ch18", "ch27", "abema-news", "nhkone"]);
+        // Next / previous inside the genre, wrapping at the ends.
+        assert_eq!(
+            cfg.neighbour_channel("ch27", true).unwrap().id(),
+            "abema-news"
+        );
+        assert_eq!(
+            cfg.neighbour_channel("abema-news", false).unwrap().id(),
+            "ch27"
+        );
+        assert_eq!(
+            cfg.neighbour_channel("nhkone", true).unwrap().id(),
+            "ch18"
+        );
+        assert_eq!(
+            cfg.neighbour_channel("ch18", false).unwrap().id(),
+            "nhkone"
+        );
+        // A one-channel genre wraps to itself.
+        assert_eq!(
+            cfg.neighbour_channel("rchannel-47", true).unwrap().id(),
+            "rchannel-47"
+        );
+        assert_eq!(
+            cfg.neighbour_channel("rchannel-47", false)
+                .unwrap()
+                .id(),
+            "rchannel-47"
+        );
+        // Unknown id is None.
+        assert!(cfg.neighbour_channel("no-such-channel", true).is_none());
+    }
+
+    #[test]
+    fn genre_channel_headless_playability() {
+        let cfg = neighbour_test_config();
+        let list = cfg.channels_in_genre("総合");
+        // 1seg entries cannot play headlessly; selenium-chrome web
+        // entries can.
+        assert!(!list[0].is_headless_playable());
+        assert!(!list[1].is_headless_playable());
+        assert!(list[2].is_headless_playable());
+        assert!(list[3].is_headless_playable());
+        // A web channel on another backend cannot play headlessly.
+        let mut cfg = cfg;
+        cfg.web[0].backend = Some("cef".to_string());
+        assert!(!cfg.channels_in_genre("総合")[2].is_headless_playable());
     }
 }

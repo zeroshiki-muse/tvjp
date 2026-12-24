@@ -214,6 +214,32 @@ def main():
             print("unmute state:", json.dumps(unmuted, ensure_ascii=False))
             check("unmute attempted", isinstance(unmuted.get("muted"), bool))
 
+            # Next / previous channel (n3): the session restarts
+            # Chrome for the next playable web channel in the same
+            # genre (1seg / non-chrome entries are skipped), and
+            # prev() walks back to the channel we started from.
+            # The neighbour depends on the live lineup, so assert
+            # the round-trip and the genre, not a fixed id.
+            start_id = channel
+            start_genre = tv.channel(start_id)["channel"].get("genre") or "総合"
+            nxt = session.next()
+            check("next channel id", isinstance(nxt.get("channel_id"), str),
+                  json.dumps(nxt, ensure_ascii=False))
+            check("next channel state agrees",
+                  session.state().get("channel_id") == nxt.get("channel_id"))
+            nxt_info = tv.channel(nxt["channel_id"])
+            check("next channel is web", nxt_info.get("kind") == "web")
+            check("next channel same genre",
+                  (nxt_info["channel"].get("genre") or "総合") == start_genre,
+                  json.dumps(nxt_info, ensure_ascii=False))
+            check("next skipped is a list", isinstance(nxt.get("skipped"), list))
+            prv = session.prev()
+            check("prev returns to start",
+                  prv.get("channel_id") == start_id,
+                  json.dumps(prv, ensure_ascii=False))
+            check("prev channel state agrees",
+                  session.state().get("channel_id") == start_id)
+
     print("ALL CHECKS PASSED")
     return 0
 

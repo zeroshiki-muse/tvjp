@@ -7,6 +7,16 @@
 - 修正は `src/chrome.rs` のみ。テスト側 (`poll_main_video`): TVer では `#episode-play` の出現を最大30秒待って実クリックし (新規 `ClickSelector` 経路)、年齢アンケートを回答し (ABEMA と同じ方式のダミー成人プロフィール)、ミュート `play()` を上限なしでポーリングする。実使用側 (`drive_player`): 再生ラウンド後の遅延モーダル処理で TVer のアンケートに回答する (ABEMA と同じ形)。他のサービス (ABEMA、NHK ONE、Twitch、YouTube Live など) には触れない汎用的な方法で、TVer 以外では各ステップは no-op になる。
 - 検証: DRM 軽量化テスト (代表5ch) が Wayland 側 (ネストした weston、Embedded Wayland Server 経路) で PASS (132.65 秒)。TVer / ABEMA NEWS / Twitch が `playing: true`、NHK ONE G/E は EME 解決。X11 フォールバック (一時的な Xvfb) でも PASS (120.06 秒)。`drive_player` の実使用経路も一時的な統合テストで確認 (ep9niwjqiy と第2エピソード epwohh81rt の両方で再生開始、アンケートモーダルは閉じる、全画面化も確認。コミットには含めない)。GUI (ネストした weston、修正ビルド) では TVer ライブと ABEMA NEWS が再生中 (`playing: true`、`soundOn=true`、`fullscreen=true`)。単体テストは 72 passed (tvjp) + 2 passed (tv-player)、0 failed。
 - 残っている点: `drive_player` 経由で再生した場合、`__tvAutoplay.soundOn` が `false` のままになる場合がある (動画自体は `muted: false`。既存の報告上の癖で、今回の範囲外のため修正していない)。TVer の年齢アンケートは初回プロファイルでのみ出るため、回答済みプロファイルでは表示されない。
+
+## 次/前のチャンネル API (n3、2026-12-24)
+
+- 2026-12-24 ~16:22 JST の指示の項目3を実装した。次の・前のチャンネルへ移動する API を追加した (FFI 2 関数、計 26 関数)。
+- 「次/前」の意味: 現在のチャンネルのジャンルの一覧の中での次/前で、末尾で折り返す。一覧は GUI のチャンネル表示と同じ順序 (1seg を先に、次に Web、どちらも地域順: 国内・海外・アジア・韓国・中国・英語の順。同じ地域では channels.toml の順)。再生中のチャンネルが無い場合は、選択中のジャンルの先頭 (次) / 末尾 (前) が対象になる。
+- 共有ロジック (`src/config.rs`): GUI とヘッドレスセッションが同じ一覧を歩くよう、順序の計算を `Config` に置いた。`region_order` を `src/app.rs` から移動 (テストも一緒に移動)、`GenreChannel` (一覧の 1 項目。`is_headless_playable()` は selenium-chrome の Web チャンネルのときだけ真)、`Config::channels_in_genre` (1 ジャンルの一覧を GUI の表示順で返す)、`Config::neighbour_channel` (指定 id の次/前。1 チャンネルだけのジャンルでは自分自身を返す。未知の id は `None`)。
+- アプリ側 (`src/app.rs`): `ViewerApp::play_next_channel()` / `play_prev_channel()` を追加 (後のメディアキー ▶▶| / |◀◀ のワーカーがこの名前で呼ぶ)。再生中のチャンネルのジャンルで `neighbour_channel` を引き、1seg なら `start_channel`、Web なら `start_web_channel` で切り替える。GUI への結び付け (ボタン・メディアキー) はまだ無い (後の項目)。
+- FFI (`src/ffi.rs`): `tvjp_play_next` / `tvjp_play_prev` を追加。セッションの Chrome を終了し、同じ使い捨てプロファイルで新しいヘッドレス Chrome を起動して次の/前の Web チャンネルを再生する。起動時の channels.toml を読み直す。1seg や selenium-chrome 以外の項目は飛ばし、飛ばした id を `"skipped"` に入れて `{"ok": true, "channel_id", "channel_name", "previous_channel_id", "skipped": [...]}` を返す。`TvjpSession` に起動時の channels.toml パスと現在のチャンネル (id, 名前) を `Mutex` で持たせ、`tvjp_play_start` の Chrome 起動は `start_headless` に切り出して切替と共有した。
+- Python 側 (`python/src/tvjp/__init__.py`): `Session.next()` / `prev()` を追加。`python/check_api.py` も拡張した (`--play` 時に next で同じジャンルの Web チャンネルへ移り、state が一致することと、prev で元のチャンネルに戻ることを確認する。隣の id はライブ編成で変わるため固定値では assert しない)。
+- 検証: cargo test --workspace --release は 81 passed (tvjp、新規 4 件を含む) + 2 passed (tv-player)、0 failed。--features wayland も同じく 81 + 2 passed。--no-default-features は 78 passed + 2 passed、0 failed。TVJP_LIB_PATH=target/release/libtvjp.so python3 python/check_api.py --play abema-news が ALL CHECKS PASSED (next で abema-news から news-plus へ移り、state が一致、同ジャンル、prev で abema-news に戻ることを確認。~/.local/lib/tvjp/libtvjp.so は旧版のため TVJP_LIB_PATH で新規ビルドを指定した。click_video は ABEMA のオーバーレイで intercept されスキップ — 項目1と同じページ側の条件)。検証はヘッドレス再生のため表示サーバに依存しない (GUI への結び付けはまだ無いため Wayland/weston での GUI 検証は行っていない)。main 20fef0c へ rebase 済み (競合は CHANGELOG.md のみ解消)。
 - GitHub リリースは作成していない。deb はリビルドしていない。
 
 ## Python API の拡充 (項目1、2026-12-24)

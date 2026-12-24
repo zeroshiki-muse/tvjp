@@ -357,6 +357,55 @@ impl ViewerApp {
         }
     }
 
+    /// Switch to the next channel in the current genre's list
+    /// (GUI order: 1seg first, then web; wraps around at the
+    /// end). The list is the genre of the channel now playing;
+    /// when nothing is playing, the selected genre filter (its
+    /// first entry for next, its last for previous). The media
+    /// keys (▶▶| / |◀◀) call this; the headless `tvjp_play_next`
+    /// is the same walk over the same list (skipping entries a
+    /// headless session cannot play).
+    pub fn play_next_channel(&mut self) {
+        self.play_neighbour_channel(true);
+    }
+
+    /// Switch to the previous channel (see `play_next_channel`).
+    pub fn play_prev_channel(&mut self) {
+        self.play_neighbour_channel(false);
+    }
+
+    fn play_neighbour_channel(&mut self, forward: bool) {
+        let current_id = self
+            .current
+            .as_ref()
+            .map(|c| c.id.clone())
+            .or_else(|| self.current_web.as_ref().map(|w| w.id.clone()));
+        let target = match current_id.as_deref() {
+            Some(id) => self.config.neighbour_channel(id, forward),
+            None => {
+                let list = self.config.channels_in_genre(&self.genre_filter);
+                if forward {
+                    list.first().copied()
+                } else {
+                    list.last().copied()
+                }
+            }
+        };
+        let Some(target) = target else {
+            return;
+        };
+        match target {
+            crate::config::GenreChannel::Seg(ch) => {
+                let ch = ch.clone();
+                self.start_channel(&ch);
+            }
+            crate::config::GenreChannel::Web(w) => {
+                let w = w.clone();
+                self.start_web_channel(&w);
+            }
+        }
+    }
+
     /// CEF backend: embedded web view in the egui tile.
     #[allow(unused_variables)] // `channel` is unused when the cef feature is off
     fn start_cef_channel(&mut self, channel: &WebChannel) {
@@ -1864,9 +1913,9 @@ impl eframe::App for ViewerApp {
         // "アジアドラマ" is Asia, "韓国…" is Korea, "中国…" is
         // China, "[英語]…" is English; everything else is domestic.)
         let mut channels = channels;
-        channels.sort_by_key(|c| region_order(&c.name));
+        channels.sort_by_key(|c| crate::config::region_order(&c.name));
         let mut web_channels = web_channels;
-        web_channels.sort_by_key(|w| region_order(&w.name));
+        web_channels.sort_by_key(|w| crate::config::region_order(&w.name));
         // Genres present in the config, in GENRES order.
         let genres = available_genres(&self.config);
 
@@ -2081,32 +2130,6 @@ impl eframe::App for ViewerApp {
 /// Genres present in the config, in GENRES order. Only genres
 /// that have at least one channel appear, so the radio buttons
 /// never offer an empty genre.
-/// Region priority for ordering channels within a genre:
-/// 0 = domestic (Japan), 1 = overseas (other than Asia/Korea/
-/// China/English), 2 = Asia, 3 = Korea, 4 = China, 5 = English
-/// (last). Keywords are from the actual channel names
-/// ("海外ドラマ映画", "アジアドラマ", "韓国ドラマ", "中国ドラマ",
-/// "[英語]ユーロニュース"). A "K" prefix ("K WORLD", "K-POP") is
-/// Korea (K-POP, K-drama). "英語" wins over the other keywords so
-/// an English channel always sorts last.
-fn region_order(name: &str) -> u8 {
-    // "K" as a prefix (K-POP, K-drama): e.g. "K WORLD". Only at the
-    // start of the name, so a "K" inside another word does not match.
-    if name.contains("英語") {
-        5
-    } else if name.contains('韓') || name.starts_with("K ") || name.starts_with("K-") {
-        3
-    } else if name.contains("中国") || name.contains("華流") {
-        4
-    } else if name.contains("アジア") {
-        2
-    } else if name.contains("海外") {
-        1
-    } else {
-        0
-    }
-}
-
 fn available_genres(config: &Config) -> Vec<String> {
     let mut out = Vec::new();
     for g in crate::config::GENRES {
@@ -2193,54 +2216,6 @@ fn char_vk(ch: char) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::region_order;
-
-    #[test]
-    fn region_order_domestic_overseas_asia_korea_china_english() {
-        // Domestic first.
-        assert_eq!(region_order("国内"), 0);
-        assert_eq!(region_order("映画"), 0);
-        assert_eq!(region_order("ABEMA"), 0);
-        // Overseas (other than Asia/Korea/China/English) second.
-        assert_eq!(region_order("海外映画"), 1);
-        // Asia third (after overseas, before Korea).
-        assert_eq!(region_order("アジアドラマ"), 2);
-        // Korea fourth.
-        assert_eq!(region_order("韓国"), 3);
-        assert_eq!(region_order("韓国ラブコメディ"), 3);
-        assert_eq!(region_order("韓流ドラマ"), 3);
-        // China fifth.
-        assert_eq!(region_order("中国"), 4);
-        assert_eq!(region_order("華流ドラマ"), 4);
-        // English last.
-        assert_eq!(region_order("[英語]ユーロニュース"), 5);
-        assert_eq!(region_order("[英語]Reuters 60"), 5);
-        // "K" as a prefix is Korea (K-POP, K-drama).
-        assert_eq!(region_order("K WORLD"), 3);
-        assert_eq!(region_order("K-POP"), 3);
-        // "K" inside a word is not a prefix: domestic.
-        assert_eq!(region_order("AKB"), 0);
-        // Full ordering: domestic < overseas < Asia < Korea < China
-        // < English.
-        let mut names = vec![
-            "[英語]Reuters 60",
-            "中国",
-            "韓国",
-            "アジアドラマ",
-            "海外映画",
-            "国内",
-        ];
-        names.sort_by_key(|n| region_order(n));
-        assert_eq!(
-            names,
-            vec![
-                "国内",
-                "海外映画",
-                "アジアドラマ",
-                "韓国",
-                "中国",
-                "[英語]Reuters 60"
-            ]
-        );
-    }
+    // (region_order moved to config.rs with its test; the GUI
+    // order is covered there, including the neighbour walk.)
 }

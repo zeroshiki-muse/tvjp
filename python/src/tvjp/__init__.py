@@ -40,6 +40,7 @@ Example:
         print(session.video())       # main <video> state
         print(session.pause())       # pause; resume() to play again
         print(session.mute(True))    # mute; volume(0.5) sets volume
+        print(session.next())      # next web channel in the genre
         print(session.eval(
             "return (()=>{const v=document.querySelector('video');"
             "return v?{paused:v.paused,currentTime:v.currentTime}:null})()"))
@@ -158,6 +159,8 @@ class _Lib:
             "tvjp_play_pause",
             "tvjp_play_resume",
             "tvjp_play_click_video",
+            "tvjp_play_next",
+            "tvjp_play_prev",
         ):
             fn = getattr(lib, name)
             fn.restype = c_void_p
@@ -287,6 +290,26 @@ class Session:
             self._lib._lib.tvjp_play_click_video, self._handle
         )
         return bool(value.get("clicked"))
+
+    def next(self):
+        """Switch to the next web channel in this session's genre
+        (the same genre list the GUI walks: 1seg first, then web,
+        each region-sorted; wraps around at the end). The session's
+        Chrome is restarted for the new channel. Entries a headless
+        session cannot play (1seg, non-selenium-chrome backends)
+        are skipped, listed under ``skipped``. Returns
+        ``{"channel_id", "channel_name", "previous_channel_id",
+        "skipped"}``. Raises TvjpError when the genre has no other
+        playable web channel."""
+        if self._closed:
+            raise TvjpError("session is closed")
+        return self._lib._call(self._lib._lib.tvjp_play_next, self._handle)
+
+    def prev(self):
+        """Switch to the previous web channel (see next())."""
+        if self._closed:
+            raise TvjpError("session is closed")
+        return self._lib._call(self._lib._lib.tvjp_play_prev, self._handle)
 
     def eval(self, script):
         """Run JavaScript in the page; returns the ``value`` field."""

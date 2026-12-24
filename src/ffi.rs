@@ -25,7 +25,10 @@
 //!   `tvjp_play_video` / `tvjp_play_pause` / `tvjp_play_resume` /
 //!   `tvjp_play_mute` / `tvjp_play_volume` / `tvjp_play_click_video`
 //!   drive the page's main `<video>` (the player driver's selection
-//!   rule), and `tvjp_play_stop` closes Chrome and frees the handle.
+//!   rule), `tvjp_play_next` / `tvjp_play_prev` move to the next /
+//!   previous web channel in the session's genre (restarting
+//!   headless Chrome for it), and `tvjp_play_stop` closes Chrome
+//!   and frees the handle.
 //!   A session must be used from one thread at a time.
 //! - 1seg channels cannot be played from here: 1seg playback needs
 //!   the GUI (receiver + decoder). `tvjp_play_start` on a 1seg id
@@ -36,7 +39,7 @@
 //!   channels.toml the usual way" (`Config::find_config`).
 
 use std::ffi::{c_char, CStr, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -380,11 +383,31 @@ pub extern "C" fn tvjp_set_audio_mode(
 pub struct TvjpSession {
     backend: Mutex<Option<ChromeBackend>>,
     profile_dir: PathBuf,
-    channel_id: String,
-    channel_name: String,
+    /// channels.toml this session was started from, reloaded on
+    /// every next / previous switch (a refresh may have rewritten
+    /// it since the session started).
+    channels_path: PathBuf,
+    /// (id, name) of the channel now playing; behind a Mutex so a
+    /// next / previous switch can update it through the *const
+    /// session handle.
+    channel: Mutex<(String, String)>,
 }
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Start a headless Chrome for one web channel (its own throwaway
+/// profile) and navigate to it with the player driver. Shared by
+/// `tvjp_play_start` and the next / previous switch.
+fn start_headless(web: &crate::config::WebChannel, profile: &Path) -> Result<ChromeBackend, String> {
+    let ua = web.user_agent.as_deref().and_then(|spec| {
+        let def = crate::chrome::default_user_agent().unwrap_or_default();
+        web::resolve_user_agent(spec, &def)
+    });
+    let backend = ChromeBackend::start_headless_with_profile(profile.to_path_buf())
+        .map_err(|e| format!("cannot start headless Chrome: {e:#}"))?;
+    backend.navigate_with_click(&web.url, ua.as_deref(), web.click_css.as_deref());
+    Ok(backend)
+}
 
 /// Start playing a web channel headlessly. Returns an opaque
 /// session handle, or NULL on failure (read the reason with
@@ -431,29 +454,24 @@ pub extern "C" fn tvjp_play_start(
             ));
             return std::ptr::null_mut();
         }
-        let ua = web.user_agent.as_deref().and_then(|spec| {
-            let def = crate::chrome::default_user_agent().unwrap_or_default();
-            web::resolve_user_agent(spec, &def)
-        });
         // Throwaway profile per session: never touch the GUI profile
         // (which holds the NHK ONE login) or another session's.
         let n = SESSION_COUNTER.fetch_add(1, Ordering::SeqCst);
         let profile = std::env::temp_dir()
             .join(format!("tvjp-python-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&profile);
-        let backend = match ChromeBackend::start_headless_with_profile(profile.clone()) {
+        let backend = match start_headless(web, &profile) {
             Ok(b) => b,
             Err(e) => {
-                set_last_error(&format!("cannot start headless Chrome: {e:#}"));
+                set_last_error(&e);
                 return std::ptr::null_mut();
             }
         };
-        backend.navigate_with_click(&web.url, ua.as_deref(), web.click_css.as_deref());
         let session = TvjpSession {
             backend: Mutex::new(Some(backend)),
             profile_dir: profile,
-            channel_id: web.id.clone(),
-            channel_name: web.name.clone(),
+            channels_path: path.clone(),
+            channel: Mutex::new((web.id.clone(), web.name.clone())),
         };
         Box::into_raw(Box::new(session))
     }));
@@ -480,10 +498,15 @@ pub extern "C" fn tvjp_play_state(session: *const TvjpSession) -> *mut c_char {
             return return_error("session is closed");
         };
         let st: ChromeState = b.state();
+        let (channel_id, channel_name) = s
+            .channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         return_json(json!({
             "ok": true,
-            "channel_id": s.channel_id,
-            "channel_name": s.channel_name,
+            "channel_id": channel_id,
+            "channel_name": channel_name,
             "running": st.running,
             "current_url": st.current_url,
             "last_error": st.last_error,
@@ -741,6 +764,121 @@ pub extern "C" fn tvjp_play_click_video(session: *const TvjpSession) -> *mut c_c
     })
 }
 
+/// Move a session to the next (`forward = true`) or previous web
+/// channel in its genre, restarting headless Chrome for it.
+/// Shared by `tvjp_play_next` / `tvjp_play_prev`.
+fn play_switch(
+    session: *const TvjpSession,
+    forward: bool,
+) -> Result<serde_json::Value, String> {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return Err("null session".to_string());
+    };
+    let current_id = s
+        .channel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+        .clone();
+    // Reload the config: a refresh may have rewritten it since
+    // the session started.
+    let cfg = Config::load(&s.channels_path).map_err(|e| {
+        format!("cannot load {}: {e:#}", s.channels_path.display())
+    })?;
+    // Walk the genre list from the current channel (the same list
+    // the GUI walks: `Config::channels_in_genre`), skipping
+    // entries a headless session cannot play (1seg, CEF / Servo).
+    // A full loop with no playable entry is an error.
+    let genre = cfg
+        .channel(&current_id)
+        .map(|c| c.genre().to_string())
+        .or_else(|| cfg.web_channel(&current_id).map(|w| w.genre().to_string()))
+        .ok_or_else(|| format!("current channel is gone from channels.toml: {current_id}"))?;
+    let list = cfg.channels_in_genre(&genre);
+    let pos = list
+        .iter()
+        .position(|c| c.id() == current_id)
+        .ok_or_else(|| format!("current channel is gone from channels.toml: {current_id}"))?;
+    let n = list.len();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut target = None;
+    for step in 1..=n {
+        let idx = if forward {
+            (pos + step) % n
+        } else {
+            (pos + n - step) % n
+        };
+        let entry = list[idx];
+        if entry.is_headless_playable() {
+            target = Some(entry);
+            break;
+        }
+        skipped.push(entry.id().to_string());
+    }
+    let Some(crate::config::GenreChannel::Web(web)) = target else {
+        return Err(format!("no playable web channel in genre {genre}"));
+    };
+    let web = web.clone();
+    // Close the old Chrome first, then start a new one on the same
+    // throwaway profile dir (removed + recreated). A session that
+    // is already stopped stays stopped instead of starting a new
+    // Chrome.
+    {
+        let mut guard = s.backend.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut old) = guard.take() else {
+            return Err("session is closed".to_string());
+        };
+        old.close();
+    }
+    let _ = std::fs::remove_dir_all(&s.profile_dir);
+    // If the new Chrome fails to start, the session is left
+    // without a backend: `tvjp_play_state` then reports it closed,
+    // and the old Chrome is already gone.
+    let backend = start_headless(&web, &s.profile_dir)?;
+    {
+        let mut guard = s.backend.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(backend);
+    }
+    let mut ch = s.channel.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::mem::replace(&mut ch.0, web.id.clone());
+    ch.1 = web.name.clone();
+    Ok(json!({
+        "ok": true,
+        "channel_id": web.id,
+        "channel_name": web.name,
+        "previous_channel_id": previous,
+        "skipped": skipped,
+    }))
+}
+
+/// Switch the session to the next web channel in its genre (the
+/// same genre list the GUI walks: 1seg first, then web, each
+/// region-sorted; wraps around at the end). The session's Chrome
+/// is closed and a new headless Chrome is started for the new
+/// channel, on the same throwaway profile dir. Entries a headless
+/// session cannot play (1seg, CEF / Servo backends) are skipped
+/// and listed under `"skipped"`. Returns `{"ok": true,
+/// "channel_id", "channel_name", "previous_channel_id",
+/// "skipped": [...]}`. A NULL or closed session, and a genre
+/// with no other playable web channel, are error JSONs.
+#[no_mangle]
+pub extern "C" fn tvjp_play_next(session: *const TvjpSession) -> *mut c_char {
+    guard_json(|| match play_switch(session, true) {
+        Ok(v) => return_json(v),
+        Err(e) => return_error(&e),
+    })
+}
+
+/// Switch the session to the previous web channel in its genre
+/// (see `tvjp_play_next`).
+#[no_mangle]
+pub extern "C" fn tvjp_play_prev(session: *const TvjpSession) -> *mut c_char {
+    guard_json(|| match play_switch(session, false) {
+        Ok(v) => return_json(v),
+        Err(e) => return_error(&e),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -914,6 +1052,14 @@ mod tests {
         let v = json_str(tvjp_play_volume(std::ptr::null(), 0.5));
         assert_eq!(v["ok"], false, "{v}");
         let v = json_str(tvjp_play_click_video(std::ptr::null()));
+        assert_eq!(v["ok"], false, "{v}");
+    }
+
+    #[test]
+    fn play_next_prev_reject_null_session() {
+        let v = json_str(tvjp_play_next(std::ptr::null()));
+        assert_eq!(v["ok"], false, "{v}");
+        let v = json_str(tvjp_play_prev(std::ptr::null()));
         assert_eq!(v["ok"], false, "{v}");
     }
 }

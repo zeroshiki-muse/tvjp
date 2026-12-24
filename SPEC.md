@@ -1522,6 +1522,69 @@ Python 側は `Tvjp.genres()` / `channel(id)` / `config()` /
   1seg プレイヤー自体の有無は `tvjp_diagnostics` の
   `backends.ffmpeg_player_lib` / `rx1seg` で分かる。
 
+### 次/前のチャンネル (n3、2026-12-24)
+
+2026-12-24 ~16:22 JST の指示の項目3。次の・前のチャンネルへ
+移動する API を追加した (FFI 2 関数、計 26 関数)。
+
+**「次/前」の意味**: 現在のチャンネルのジャンルの一覧の中での
+次/前。末尾で折り返す。一覧は GUI のチャンネル表示と同じ順序
+(1seg を先に、次に Web、どちらも地域順:
+国内・海外・アジア・韓国・中国・英語の順。同じ地域では
+channels.toml の順)。再生中のチャンネルが無い場合は、選択中の
+ジャンル (GUI) の先頭 (次) / 末尾 (前) が対象になる。
+
+**共有ロジック** (`src/config.rs`): GUI とヘッドレスセッションが
+同じ一覧を歩くよう、順序の計算を `Config` に置いた。
+
+- `region_order(name)` — 地域順の優先度 (0 国内〜5 英語)。
+  `src/app.rs` から移動した (テストも一緒に移動)。
+- `GenreChannel` — ジャンル一覧の 1 項目 (1seg か Web)。
+  `is_headless_playable()` は selenium-chrome の Web チャンネル
+  のときだけ真 (1seg は GUI の受信 + 復号が必要で、CEF / Servo
+  にはヘッドレスセッションが無い)。
+- `Config::channels_in_genre(genre)` — 1 ジャンルの一覧を GUI
+  の表示順で返す。
+- `Config::neighbour_channel(current_id, forward)` — 指定 id の
+  次 (`forward = true`) / 前 (`false`) のチャンネルを返す。
+  末尾で折り返し、1 チャンネルだけのジャンルでは自分自身を返す。
+  未知の id は `None`。
+
+**アプリ側** (`src/app.rs`): `ViewerApp::play_next_channel()` /
+`play_prev_channel()` を追加した (後のメディアキー
+▶▶| / |◀◀ のワーカーがこの名前で呼ぶ)。再生中のチャンネル
+のジャンルで `neighbour_channel` を引き、1seg なら
+`start_channel`、Web なら `start_web_channel` で切り替える
+(既存の切替経路と同じで、1seg/Web 間の移動もそのまま動く)。
+再生中でなければ選択中のジャンルの先頭 / 末尾へ行く。
+GUI への結び付け (ボタン・メディアキー) はまだ無い (後の項目)。
+
+**FFI** (`src/ffi.rs`):
+
+- `tvjp_play_next(session)` / `tvjp_play_prev(session)` —
+  セッションをそのジャンルの次の / 前の Web チャンネルへ移す。
+  現在の Chrome を終了し、同じ使い捨てプロファイルで新しい
+  ヘッドレス Chrome を起動する (セッションが覚えている
+  channels.toml を読み直すため、更新後の編成にも追従する)。
+  1seg や selenium-chrome 以外の項目は飛ばし、飛ばした id を
+  `"skipped"` に入れる。`{"ok": true, "channel_id",
+  "channel_name", "previous_channel_id", "skipped": [...]}` を
+  返す。ジャンルに再生可能な Web チャンネルが他に無いときは
+  自分自身へ戻る (飛ばした項目だけが `"skipped"` に入る)。
+  NULL / 停止済みセッションはエラー JSON。新しい Chrome の
+  起動に失敗したときはセッションは停止状態になる (古い Chrome
+  は既に終了しているため、`tvjp_play_state` は closed を返す)。
+- セッションが現在のチャンネルを覚えるため、`TvjpSession` に
+  起動時の channels.toml パスと、(id, 名前) を `Mutex` で持たせた
+  (`*const` ハンドル経由で切替時に更新する)。`tvjp_play_start`
+  の Chrome 起動は `start_headless` に切り出し、切替と共有した。
+
+Python 側は `Session.next()` / `prev()` を追加した (戻り値は
+上記の dict)。`check_api.py` も拡張した (`--play` 時に next で
+同じジャンルの Web チャンネルへ移り、state が一致することと、
+prev で元のチャンネルに戻ることを確認する。隣の id はライブ
+編成で変わるため固定値では assert しない)。
+
 ### 検証記録 (2026-12-24)
 
 - `cargo build --workspace --release` 成功 (既定・wayland あり)。
