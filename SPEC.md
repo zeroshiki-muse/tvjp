@@ -455,11 +455,22 @@ GNOME のメディアコントロール、`playerctl` / `dbus-send` から操作
 
 | メディアキー | MPRIS メソッド | 呼び出す `ViewerApp` メソッド |
 |---|---|---|
-| ■ (Stop) | `Stop` / `Pause` | `stop_playback` |
-| ▶ (Play) | `Play` | `resume_playback` |
-| ▶/■ トグル | `PlayPause` | `is_playing` により `stop_playback` / `resume_playback` |
-| ▶▶\| (Next) | `Next` | `play_next_channel` |
-| \|◀◀ (Previous) | `Previous` | `play_prev_channel` |
+| ⏹ (Stop) | `Stop` / `Pause` | `stop_playback` |
+| ▶️ (Play) | `Play` | `resume_playback` |
+| ▶️/⏹ トグル | `PlayPause` | `is_playing` により `stop_playback` / `resume_playback` |
+| ⏭ (Next) | `Next` | `play_next_channel` |
+| ⏮ (Previous) | `Previous` | `play_prev_channel` |
+
+ドキュメントでの記号の対応表 (2026-12-24、バッチ3項目2): ドキュメントでは
+停止・再生・次・前の操作を下の絵文字で書く。GUI のボタン表示そのものは
+■ / ▶ のままで、画面表示を指す記述では旧記号をそのまま使う。
+
+| 操作 | ドキュメントの絵文字 | 旧記号 (GUI の表示・メディアキーの刻印) |
+|---|---|---|
+| 停止 | ⏹ | ■ |
+| 再生 | ▶️ | ▶ |
+| 次のチャンネル | ⏭ | ▶▶\| |
+| 前のチャンネル | ⏮ | \|◀◀ |
 
 実装は `src/mpris.rs` (zbus 5、`tokio` feature)。停止・再生・チャンネル
 切替のロジックは複製せず、上のメソッドを呼ぶだけである。D-Bus の処理は
@@ -1708,7 +1719,7 @@ channels.toml の順)。再生中のチャンネルが無い場合は、選択�
   未知の id は `None`。
 
 **アプリ側** (`src/app.rs`): `ViewerApp::play_next_channel()` /
-`play_prev_channel()` を追加した (メディアキー ▶▶| / |◀◀ が
+`play_prev_channel()` を追加した (メディアキー ⏭ / ⏮ が
 この名前で呼ぶ)。再生中のチャンネル
 のジャンルで `neighbour_channel` を引き、1seg なら
 `start_channel`、Web なら `start_web_channel` で切り替える

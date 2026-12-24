@@ -112,7 +112,7 @@ YouTube Live、NHK ONE、TBS FREE、ニコニコ生放送、Twitch などです�
 
 ### メディアキー
 
-キーボードのメディアキー（■ ▶ ▶▶| |◀◀）や GNOME のメディアコントロール、`playerctl` からも操作できます（MPRIS、D-Bus 名 `org.mpris.MediaPlayer2.tvjp`）。■ が停止、▶ が再開、▶▶| / |◀◀ が同じジャンルでの次 / 前のチャンネルへの切替です。ワンセグ・Web共通です。詳しくは `SPEC.md` の「メディアキー (MPRIS)」を参照してください。
+キーボードのメディアキー（⏹ ▶️ ⏭ ⏮）や GNOME のメディアコントロール、`playerctl` からも操作できます（MPRIS、D-Bus 名 `org.mpris.MediaPlayer2.tvjp`）。⏹ が停止、▶️ が再開、⏭ / ⏮ が同じジャンルでの次 / 前のチャンネルへの切替です。ワンセグ・Web共通です。詳しくは `SPEC.md` の「メディアキー (MPRIS)」を参照してください。
 
 ### ジャンル
 
