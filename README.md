@@ -1,3 +1,5 @@
+English version: [README.en.md](README.en.md)
+
 # TVJP — Television Viewer for Japanese Programs
 
 ワンセグ放送とインターネットTV・ライブ配信を同じ画面で見るためのアプリです。
