@@ -331,11 +331,11 @@ fn refresh_abema(backend: &mut ChromeBackend) -> Result<(String, usize)> {
 /// "ABEMA" (abema-anime, アニメ). "ABEMA NEWS" is the channel's
 /// brand name, so it stays.
 /// "コメディ"/"ロマンス" -> ドラマ; "麻雀"/"将棋" -> ゲーム;
-/// "SPORTS"/"格闘"/"プロレス"/"競輪"/"オートレース"/"BOATRACE"/"ボートレース" -> スポーツ;
+/// "SPORT"/"格闘"/"プロレス"/"競輪"/"オートレース"/"BOATRACE"/"ボートレース" -> スポーツ;
 /// "HIPHOP" -> 音楽. These new rules come after ドラマ/アニメ/NEWS,
 /// so "アニメ" still wins over "コメディ" (e.g. ラブコメアニメ).
 /// The new keywords are not stripped from the name (stripping them
-/// would empty short names like "麻雀" or "SPORTS").
+/// would empty short names like "麻雀" or "SPORT").
 
 /// Japanese Wikipedia API (MediaWiki) for anime detection.
 /// Only channels whose genre could not be determined from the
@@ -470,7 +470,7 @@ fn genre_name(name: &str) -> (Option<&'static str>, String) {
         // Mahjong/shogi -> 趣味 (the ゲーム genre was merged into
         // 趣味, 2026-12-17).
         (Some("趣味"), tidy(&base))
-    } else if base.contains("SPORTS")
+    } else if base.contains("SPORT")
         || base.contains("格闘")
         || base.contains("プロレス")
         || base.contains("競輪")
@@ -1319,6 +1319,16 @@ mod tests {
         assert_eq!(
             genre_name("SPORTSチャンネル"),
             (Some("スポーツ"), "SPORTS".to_string())
+        );
+        // "SPORT" (without the S) -> スポーツ: e.g. ABEMA
+        // "MOTOR SPORT" (motor-sport). 2026-12-25.
+        assert_eq!(
+            genre_name("MOTOR SPORTチャンネル"),
+            (Some("スポーツ"), "MOTOR SPORT".to_string())
+        );
+        assert_eq!(
+            genre_name("SPORTチャンネル"),
+            (Some("スポーツ"), "SPORT".to_string())
         );
         assert_eq!(
             genre_name("格闘チャンネル"),

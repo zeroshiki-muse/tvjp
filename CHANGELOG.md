@@ -1,5 +1,9 @@
 # CHANGELOG — TVJP 開発の経緯
 
+## Unreleased
+
+- チャンネル名に「SPORT」を含むものはスポーツ扱いにする（例：ABEMA「MOTOR SPORT」。従来は「SPORTS」のみ）。
+
 ## 0.7.2 (2026-12-25)
 
 - 英語版 README（0.7.1 の内容に加えて README を英語化）。python/README.md は英語が手前・日本語が後の構成にし、ルート README は日本語を主として英語版を README.en.md として分離。PyPI の long_description が初めて英語から始まる。
