@@ -847,14 +847,21 @@ pub struct ChromeBackend {
 /// State of the page's main `<video>` (the player driver's
 /// selection rule: the largest video over 100x100 px), as JSON:
 /// `{"ok": true, "exists": true, "paused", "muted", "volume",
-/// "current_time", "duration", "ready_state", "width", "height"}`.
-/// No video yet (still loading) is `{"ok": true, "exists": false}`.
+/// "current_time", "duration", "ready_state", "width", "height",
+/// "loading"}`. `loading` is true while playback has not been
+/// confirmed: no video yet, or the video is paused at time 0 with
+/// `ready_state < 3` (not enough data to play yet). Once the video
+/// is playing, has played (`current_time > 0`), or is paused but
+/// ready (`ready_state >= 3`, e.g. waiting for a user gesture),
+/// `loading` is false.
+/// No video yet (still loading) is `{"ok": true, "exists": false,
+/// "loading": true}`.
 pub(crate) const VIDEO_STATE_JS: &str = r#"return (() => {
   const vs = Array.from(document.querySelectorAll('video')).filter(v => {
     const r = v.getBoundingClientRect();
     return r.width > 100 && r.height > 100;
   });
-  if (!vs.length) return {exists: false};
+  if (!vs.length) return {exists: false, loading: true};
   vs.sort((a, b) => {
     const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
     return (rb.width * rb.height) - (ra.width * ra.height);
@@ -863,7 +870,8 @@ pub(crate) const VIDEO_STATE_JS: &str = r#"return (() => {
   const r = v.getBoundingClientRect();
   return {exists: true, paused: v.paused, muted: v.muted, volume: v.volume,
     currentTime: v.currentTime, duration: v.duration,
-    readyState: v.readyState, width: r.width, height: r.height};
+    readyState: v.readyState, width: r.width, height: r.height,
+    loading: v.paused && v.currentTime === 0 && v.readyState < 3};
 })()"#;
 
 /// The video-state script with a synchronous action run on the main
@@ -888,7 +896,7 @@ pub(crate) const VIDEO_RESUME_JS: &str = r#"(() => {
       const r = v.getBoundingClientRect();
       return r.width > 100 && r.height > 100;
     });
-    if (!vs.length) return {exists: false};
+    if (!vs.length) return {exists: false, loading: true};
     vs.sort((a, b) => {
       const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
       return (rb.width * rb.height) - (ra.width * ra.height);
@@ -897,13 +905,14 @@ pub(crate) const VIDEO_RESUME_JS: &str = r#"(() => {
     const r = v.getBoundingClientRect();
     return {exists: true, paused: v.paused, muted: v.muted, volume: v.volume,
       currentTime: v.currentTime, duration: v.duration,
-      readyState: v.readyState, width: r.width, height: r.height};
+      readyState: v.readyState, width: r.width, height: r.height,
+      loading: v.paused && v.currentTime === 0 && v.readyState < 3};
   };
   const vs = Array.from(document.querySelectorAll('video')).filter(v => {
     const r = v.getBoundingClientRect();
     return r.width > 100 && r.height > 100;
   });
-  if (!vs.length) { done({exists: false}); return; }
+  if (!vs.length) { done({exists: false, loading: true}); return; }
   vs.sort((a, b) => {
     const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
     return (rb.width * rb.height) - (ra.width * ra.height);
@@ -1144,6 +1153,38 @@ impl ChromeBackend {
         rx
     }
 
+    /// Fire-and-forget video-state read for the GUI loading poll:
+    /// the blocking eval runs on a spawned thread (the driver
+    /// thread may be busy with a navigation, and the UI thread must
+    /// never block on it) and the result arrives on the returned
+    /// channel. Same mechanism as `set_video_volume_async`.
+    pub fn video_state_async(
+        &self,
+    ) -> std::sync::mpsc::Receiver<Result<Value>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cmd_tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Result<Value>>();
+            // recv_timeout yields the *sent* Result, so the outer
+            // `?` unwraps the channel result and the tail is the
+            // inner video-state Result (same shape as
+            // `set_video_volume_async`).
+            let res: Result<Value> = (|| -> Result<Value> {
+                cmd_tx
+                    .send(ChromeCmd::Eval {
+                        script: VIDEO_STATE_JS.to_string(),
+                        reply: reply_tx,
+                    })
+                    .context("chrome driver thread is gone")?;
+                reply_rx
+                    .recv_timeout(Duration::from_secs(15))
+                    .context("chrome eval timed out")?
+            })();
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
     /// Click the first <video> element (blocking, up to `timeout`).
     /// Returns whether one was found and clicked.
     pub fn click_video(&self, timeout: Duration) -> Result<bool> {
@@ -1245,7 +1286,7 @@ const VIDEO_VOLUME_JS: &str = r#"return (() => {
     const r = v.getBoundingClientRect();
     return r.width > 100 && r.height > 100;
   });
-  if (!vs.length) return {exists: false};
+  if (!vs.length) return {exists: false, loading: true};
   vs.sort((a, b) => {
     const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
     return (rb.width * rb.height) - (ra.width * ra.height);
@@ -1256,7 +1297,8 @@ const VIDEO_VOLUME_JS: &str = r#"return (() => {
   const r = v.getBoundingClientRect();
   return {exists: true, paused: v.paused, muted: v.muted, volume: v.volume,
     currentTime: v.currentTime, duration: v.duration,
-    readyState: v.readyState, width: r.width, height: r.height};
+    readyState: v.readyState, width: r.width, height: r.height,
+    loading: v.paused && v.currentTime === 0 && v.readyState < 3};
 })()"#;
 
 /// Build the volume script for `volume` (0.0-1.0, clamped; a
