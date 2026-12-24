@@ -186,6 +186,13 @@ pub struct ViewerApp {
     playing: bool,
     /// Last channel started (see `LastPlayed`).
     last_played: Option<LastPlayed>,
+    /// App-wide fullscreen (F11): winit fullscreen + the channel
+    /// list / status bar hidden, video only. Toggled by F11 (or
+    /// the 全画面 button); see `toggle_fullscreen`.
+    fullscreen: bool,
+    /// Until when the "全画面表示中 — F11で終了" hint is shown
+    /// after entering fullscreen.
+    fullscreen_hint_until: Option<Instant>,
     file_mode: Option<String>,
     /// MPRIS media-key service (see `src/mpris.rs`): the command
     /// channel + shared state. Started lazily on the first
@@ -322,6 +329,8 @@ impl ViewerApp {
             refresh_tx,
             playing: false,
             last_played: None,
+            fullscreen: false,
+            fullscreen_hint_until: None,
             file_mode: file_mode.clone(),
             mpris: None,
             mpris_started: false,
@@ -1123,6 +1132,24 @@ impl ViewerApp {
         }
     }
 
+    /// Toggle app-wide fullscreen: winit fullscreen via the
+    /// viewport command + hide the channel list / status bar
+    /// (video only; the video area below then fills the window).
+    /// Entering fullscreen shows a short hint (F11 to exit) drawn
+    /// by ui(); the hint expires on its own, so after ~3 s the
+    /// window shows nothing but the video.
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        if self.fullscreen {
+            self.fullscreen_hint_until = Some(Instant::now() + Duration::from_secs(3));
+            log::info!("fullscreen on (F11)");
+        } else {
+            self.fullscreen_hint_until = None;
+            log::info!("fullscreen off (F11)");
+        }
+    }
+
     /// Is the current web channel on the Servo backend?
     #[cfg(feature = "servo")]
     fn is_servo_channel(&self) -> bool {
@@ -1585,6 +1612,14 @@ impl ViewerApp {
         }
         for ev in key_events {
             if let egui::Event::Key { key, pressed, .. } = ev {
+                // F11 is the app's own fullscreen toggle (see
+                // logic()): never forward it to Chrome, or
+                // Chrome's toplevel fullscreen inside the
+                // embedded Wayland server would toggle too and
+                // the two would fight.
+                if !key_forwarded_to_chrome(key) {
+                    continue;
+                }
                 if let Some(code) = crate::wayland_embed::keycode_for_egui_key(key) {
                     server.key(code, pressed);
                 }
@@ -1939,6 +1974,7 @@ impl ViewerApp {
             "version": env!("CARGO_PKG_VERSION"),
             "git_commit": option_env!("TVJP_GIT_HASH").unwrap_or("unknown"),
             "playing": self.playing,
+            "fullscreen": self.fullscreen,
             "status": self.status,
             "genre_filter": self.genre_filter,
             "audio_mode": self.audio_mode.as_str(),
@@ -2038,6 +2074,13 @@ impl eframe::App for ViewerApp {
         if let Some(mpris) = &self.mpris {
             let (track_id, title) = self.current_mpris_track();
             mpris.update_state(self.playing, &title, &track_id);
+        }
+        // F11: app-wide fullscreen toggle (winit fullscreen +
+        // hide the panels). Handled here, before ui(), so it works
+        // with any channel (1seg, web, none) and is never
+        // forwarded to Chrome (see key_forwarded_to_chrome).
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.toggle_fullscreen(ctx);
         }
         // Diagnostic: track repaint cadence and playback progress.
         let now = Instant::now();
@@ -2280,6 +2323,9 @@ impl eframe::App for ViewerApp {
         // Genres present in the config, in GENRES order.
         let genres = available_genres(&self.config);
 
+        // Fullscreen: hide the channel list and the status bar,
+        // video only (the video area below then fills the window).
+        if !self.fullscreen {
         egui::Panel::top("channels").show(ui, |ui| {
             // Genre filter as radio buttons + channel refresh (update
             // button). Radio buttons stay inside the parent window;
@@ -2292,6 +2338,12 @@ impl eframe::App for ViewerApp {
                 }
                 if ui.button("チャンネル更新").clicked() {
                     self.start_refresh();
+                }
+                // App-wide fullscreen (F11). The button is only
+                // visible while windowed (the panel is hidden in
+                // fullscreen); exiting fullscreen is via F11.
+                if ui.button("全画面 (F11)").clicked() {
+                    self.toggle_fullscreen(ui.ctx());
                 }
                 if self.refresh_running {
                     ui.label("更新中…");
@@ -2454,6 +2506,8 @@ impl eframe::App for ViewerApp {
                     ui.separator();
                 }
                 ui.label(&self.status);
+                ui.separator();
+                ui.label("F11: 全画面");
                 if self.file_mode.is_some() {
                     ui.separator();
                     ui.label("(ファイル再生)");
@@ -2486,6 +2540,23 @@ impl eframe::App for ViewerApp {
                 }
             });
         });
+        } // !self.fullscreen: panels hidden in fullscreen
+
+        // Transient hint just after entering fullscreen (the
+        // panels, including the 全画面 button, are hidden, so the
+        // exit key has to be discoverable). Shown ~3 s, then the
+        // window shows nothing but the video.
+        if self.fullscreen {
+            if let Some(until) = self.fullscreen_hint_until {
+                if Instant::now() < until {
+                    egui::Area::new(egui::Id::unique("fullscreen-hint"))
+                        .anchor(egui::Align2::LEFT_TOP, [8.0, 8.0])
+                        .show(ui.ctx(), |ui| {
+                            ui.label("全画面表示中 — F11で終了");
+                        });
+                }
+            }
+        }
 
         // Video in the remaining space.
         if self.current_web.is_some() {
@@ -2523,6 +2594,19 @@ impl eframe::App for ViewerApp {
         };
         ui.ctx().request_repaint_after(delay);
     }
+}
+
+/// Keys the app handles itself and never forwards to Chrome.
+/// F11 toggles the app's own fullscreen (winit set_fullscreen +
+/// hide the panels); forwarding it as well would also toggle
+/// Chrome's toplevel fullscreen inside the embedded Wayland
+/// server, so the two would fight. (The CEF path never sees F11
+/// anyway: key_vk has no F11 mapping.)
+/// (Only compiled with the `wayland` feature: the only caller is
+/// the embedded-Wayland forwarding path.)
+#[cfg(feature = "wayland")]
+fn key_forwarded_to_chrome(key: egui::Key) -> bool {
+    key != egui::Key::F11
 }
 
 /// Genres present in the config, in GENRES order. Only genres
@@ -2616,4 +2700,20 @@ fn char_vk(ch: char) -> i32 {
 mod tests {
     // (region_order moved to config.rs with its test; the GUI
     // order is covered there, including the neighbour walk.)
+    // (The F11 test only runs with the `wayland` feature: the
+    // helper it tests is Wayland-only.)
+    #[test]
+    #[cfg(feature = "wayland")]
+    fn f11_is_app_fullscreen_key_not_forwarded_to_chrome() {
+        use super::key_forwarded_to_chrome;
+        use eframe::egui;
+        // F11 toggles the app's own fullscreen; forwarding it
+        // would also toggle Chrome's toplevel fullscreen.
+        assert!(!key_forwarded_to_chrome(egui::Key::F11));
+        // Everything else still reaches Chrome.
+        assert!(key_forwarded_to_chrome(egui::Key::A));
+        assert!(key_forwarded_to_chrome(egui::Key::Enter));
+        assert!(key_forwarded_to_chrome(egui::Key::Escape));
+        assert!(key_forwarded_to_chrome(egui::Key::F5));
+    }
 }

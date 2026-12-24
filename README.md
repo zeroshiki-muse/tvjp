@@ -139,6 +139,10 @@ Chrome は別ウィンドウですが、タイル領域にぴったり重ねて�
 チャンネルに切り替えると自動で再生され、動画はウィンドウ内で全画面に
 なります (Chrome ウィンドウ自体は通常のウィンドウのままです)。
 
+F11キーでアプリ全体を全画面にできます。チャンネル一覧やステータス
+バーも隠れて映像だけになります。もう一度F11で元に戻ります (詳しくは
+SPEC.md の「全画面表示 (F11キー)」を参照)。
+
 Wayland デスクトップ (GNOME など) では、tvjp 内の Embedded Wayland Server で Chrome をタイルに埋め込んで表示します (0.6.0 から `wayland` feature が既定で有効。`make install FEATURES=wayland` は不要になった。`--no-default-features` でビルドした場合は Wayland で Chrome は連動しません)。
 
 - NHK ONE はアカウント登録 (ログイン) が必要な場合があります。
