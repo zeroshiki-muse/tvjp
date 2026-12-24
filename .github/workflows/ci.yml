@@ -48,7 +48,12 @@ jobs:
         run: cargo test --workspace --release
       - name: cargo test (no default features)
         run: cargo test --workspace --release --no-default-features
+      - name: Build the Python shared library
+        # cargo test does not build the cdylib (libtvjp.so); the
+        # Python API check needs it explicitly.
+        run: cargo build -p tvjp --release
       - name: Python API check (headless, no --play)
-        run: |
-          cd python
-          TVJP_LIB_PATH=../target/release/libtvjp.so python3 check_api.py
+        # Run from the repo root (the script's documented usage) so
+        # channels.toml is found via the cwd search; from python/
+        # it would fall through to the system copy (absent here).
+        run: TVJP_LIB_PATH=target/release/libtvjp.so python3 python/check_api.py
