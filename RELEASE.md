@@ -33,10 +33,22 @@ PyPI への公開は OIDC (Trusted Publishing) で行うため、保存してお
    差分が tvjp のバージョンだけであることを確認してコミットする。
    再生成を忘れると Build wheel ジョブが `cargo build --locked` で
    失敗する（0.7.1 のリリースで実際に失敗した）。
-5. コミットして main に push する。
+5. `python/pyproject.toml` の `version` と
+   `python/src/tvjp/__init__.py` の `__version__` を同じリリース版の
+   バージョンに合わせる（`.dev0` は付けない）。
+6. ドキュメントのバージョン記述を新しいバージョンに合わせる。
+   README.md / README.en.md の deb ファイル名、
+   `python/README.md` のバージョン記述（「PyPI に公開されている X の
+   manylinux wheel」や API 使用例の `{"version": "X", ...}`）、
+   AGENTS.md / SPEC.md の現状バージョンの記述など、現状のバージョンを
+   指す箇所を更新する（0.7.1 のときにコミット ab5defc で行った修正が例）。
+   歴史的な記述（CHANGELOG.md の過去の節、過去のリリース時の出来事の
+   記録など）は直さないこと。
+7. コミットして main に push する。
 
-`python/pyproject.toml` のバージョン（`0.7.0.dev0`）は手で上げないこと。
-タグ付きビルドでは、ワークフローがタグからバージョンを上書きする。
+タグ付きビルドでは、ワークフローがタグからバージョンを上書きするが、
+`python/pyproject.toml` 自体もリリース版のバージョンを指すようにする
+（手順 5）。
 deb のバージョンは `scripts/build-deb.sh` が Cargo.toml から読み、
 Debian リビジョン `-1` を付ける（例：`0.7.1-1`）。
 
@@ -132,5 +144,3 @@ PyPI は同じバージョンの再アップロードを禁止するため、タ
 
 - `python/check_api.py` が期待バージョンを Cargo.toml から読むようにする。
   そうすれば、バージョンバンプのたびに期待値を直す必要がなくなる。
-- README のバージョン記述（deb ファイル名、`python/README.md` の
-  バージョン言及）も、リリース時に合わせて更新すること。
