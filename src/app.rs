@@ -186,13 +186,20 @@ pub struct ViewerApp {
     /// one per ~100 ms while a text input is active). Wayland-only.
     #[cfg(feature = "wayland")]
     ime_caret_last_try: Option<Instant>,
-    /// Char count of the last preedit text forwarded to Chrome
-    /// while a composition is active (None = no composition
-    /// tracked). Wayland-only.
+    /// Char count of the last non-empty preedit text forwarded
+    /// to Chrome while a composition is active (None = no
+    /// composition tracked). An empty preedit does not clear it:
+    /// fcitx5 sends one immediately before a commit, and the
+    /// commit-time prediction needs the length the commit is the
+    /// head of. Reset when the text input deactivates.
+    /// Wayland-only.
     #[cfg(feature = "wayland")]
     ime_preedit_chars: Option<usize>,
-    /// Surface-px x of the caret at the preedit end, from the last
-    /// JS caret eval (None = unknown). Wayland-only.
+    /// Surface-px x of the conversion range's end (the preedit's
+    /// right edge), from the last JS caret eval (None = unknown).
+    /// The caret itself is at the range's start after a fcitx5
+    /// partial confirm, so the end is reported separately by the
+    /// JS (see CARET_RECT_JS `ex`). Wayland-only.
     #[cfg(feature = "wayland")]
     ime_caret_end_x: Option<i32>,
     /// Whether the last JS caret eval saw an active composition.
@@ -1685,7 +1692,7 @@ impl ViewerApp {
                     self.ime_caret_rx = None;
                     if let Some(sr) = parse_caret_rect(&v, self.web_size) {
                         self.ime_caret_rect = Some(sr);
-                        // Caret (preedit end) and composition flag,
+                        // Conversion range end and composition flag,
                         // for the commit-time prediction below.
                         let vw = v.get("vw").and_then(|v| v.as_f64()).unwrap_or(0.0);
                         if vw > 0.0 {
@@ -1759,6 +1766,23 @@ impl ViewerApp {
         };
         let ms = crate::APP_START.elapsed().as_millis();
         log.write(&format!("{ms}ms {line}"));
+    }
+
+    /// Next tracked preedit length after a forwarded preedit of
+    /// `nchars` chars, given the currently tracked `current`. An
+    /// empty preedit keeps the previous length: fcitx5 sends one
+    /// immediately before a commit (clearing the old preedit
+    /// display), and the following commit is the head of that
+    /// preedit — the commit-time prediction needs its length.
+    /// Clearing here would make the prediction a no-op for
+    /// fcitx5. (Wayland-only.)
+    #[cfg(feature = "wayland")]
+    fn next_ime_preedit_chars(current: Option<usize>, nchars: usize) -> Option<usize> {
+        if nchars > 0 {
+            Some(nchars)
+        } else {
+            current
+        }
     }
 
     /// After a host IME commit of `committed_chars` chars, move the
@@ -2034,10 +2058,14 @@ impl ViewerApp {
                             // Track the preedit length: a following
                             // Commit is its head, so the remaining
                             // range starts part-way along it (see
-                            // predict_ime_commit_rect).
+                            // predict_ime_commit_rect). An empty
+                            // preedit keeps the previous length
+                            // (fcitx5 sends one before a commit).
                             let nchars = text.chars().count();
-                            self.ime_preedit_chars =
-                                if nchars == 0 { None } else { Some(nchars) };
+                            self.ime_preedit_chars = Self::next_ime_preedit_chars(
+                                self.ime_preedit_chars,
+                                nchars,
+                            );
                             self.ime_log_line(format!(
                                 "[ime] fwd preedit chars={nchars} cursor=({begin},{end})"
                             ));
@@ -3454,5 +3482,19 @@ mod tests {
         assert_eq!(ViewerApp::predict_ime_commit_start_x(224, 264, 2, 3), None);
         assert_eq!(ViewerApp::predict_ime_commit_start_x(264, 224, 2, 1), None);
         assert_eq!(ViewerApp::predict_ime_commit_start_x(224, 224, 2, 1), None);
+    }
+
+    #[test]
+    #[cfg(feature = "wayland")]
+    fn ime_preedit_chars_survives_empty_preedit_before_commit() {
+        use super::ViewerApp;
+        // fcitx5 sends an empty preedit immediately before a
+        // commit; the tracked length must survive it, or the
+        // commit-time prediction never runs (no `predict` line in
+        // the IME log, rect stuck at the old range start).
+        assert_eq!(ViewerApp::next_ime_preedit_chars(None, 0), None);
+        assert_eq!(ViewerApp::next_ime_preedit_chars(Some(2), 0), Some(2));
+        assert_eq!(ViewerApp::next_ime_preedit_chars(Some(2), 1), Some(1));
+        assert_eq!(ViewerApp::next_ime_preedit_chars(None, 3), Some(3));
     }
 }

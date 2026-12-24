@@ -936,7 +936,24 @@ pub(crate) const CARET_RECT_JS: &str = r#"return (() => {
       return {x: x, y: y, w: 2, h: lh};
     };
     const measure = (el) => measureUpTo(el, el.selectionStart);
-    const st = window.__tvjpIme = {composing: false, startRect: null, preeditText: '', log: [], measure: measure, measureUpTo: measureUpTo};
+    // Where the preedit sits in the value, relative to the caret.
+    // Returns the preedit's start index, or null when it cannot be
+    // determined. The caret is at the preedit's end while typing
+    // (Chrome's usual placement) but at its start after a fcitx5
+    // partial confirm (the host IME sends the preedit cursor as
+    // (0,0)), so both must be checked. Prefer the start: it is the
+    // position the candidate window must follow, and it is the
+    // fcitx5 case. (Selection offsets and string lengths are all
+    // UTF-16 units here, so the slice arithmetic lines up.)
+    const preeditStartIdx = (el, pt) => {
+      if (!pt || typeof el.selectionStart !== 'number' || el.isContentEditable) return null;
+      const sel = el.selectionStart;
+      const val = el.value;
+      if (val.slice(sel, sel + pt.length) === pt) return sel;
+      if (val.slice(sel - pt.length, sel) === pt) return sel - pt.length;
+      return null;
+    };
+    const st = window.__tvjpIme = {composing: false, startRect: null, preeditText: '', log: [], measure: measure, measureUpTo: measureUpTo, preeditStartIdx: preeditStartIdx};
     // Event log for the real-desktop diagnosis: entries carry
     // kinds, lengths and positions only, never the typed text.
     // They are drained by every CARET_RECT_JS evaluation and
@@ -958,24 +975,29 @@ pub(crate) const CARET_RECT_JS: &str = r#"return (() => {
     document.addEventListener('compositionstart', (e) => {
       st.composing = true;
       // The start event may already carry preedit text: then the
-      // caret can already sit at the preedit's end, so derive the
-      // start by subtracting the preedit length instead of
+      // caret can sit at the preedit's end (Chrome's usual
+      // placement) or at its start (fcitx5 sends the preedit
+      // cursor as (0,0)), so derive the start from where the
+      // preedit sits in the value (preeditStartIdx) instead of
       // trusting the caret position. (Chrome's start event
       // usually carries no data; the empty-data path below is the
       // common one, verified in the probe.)
       const d = e.data || '';
       st.preeditText = d;
-      const m = (d && e.target && typeof e.target.selectionStart === 'number')
-        ? measureUpTo(e.target, e.target.selectionStart - d.length)
-        : measure(e.target);
+      let m = null;
+      if (d && e.target && typeof e.target.selectionStart === 'number' && !e.target.isContentEditable) {
+        const idx = preeditStartIdx(e.target, d);
+        m = idx !== null ? measureUpTo(e.target, idx) : measure(e.target);
+      } else {
+        m = measure(e.target);
+      }
       st.startRect = m ? {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight} : null;
       logEv('start', d.length);
     }, true);
     document.addEventListener('compositionupdate', (e) => {
-      // Remember the current preedit text: the conversion range
-      // starts preedit.length chars before the caret (which sits
-      // at the preedit's end). The start is re-derived from it on
-      // every read below, so the candidate window follows the
+      // Remember the current preedit text: the conversion range's
+      // start is re-derived from it on every read below (see
+      // preeditStartIdx), so the candidate window follows the
       // range even when part of it is confirmed and the
       // composition keeps going with a shorter preedit (no new
       // compositionstart).
@@ -1011,15 +1033,22 @@ pub(crate) const CARET_RECT_JS: &str = r#"return (() => {
   if (!el) return {log: drain()};
   // During composition the candidate window belongs at the left
   // edge of the conversion range. Prefer the range derived from
-  // the current preedit (caret minus preedit length); fall back
-  // to the caret position recorded at compositionstart (before
-  // the preedit text existed), e.g. before the first
-  // compositionupdate or when the preedit text is unknown.
+  // the current preedit (where it sits in the value relative to
+  // the caret, see preeditStartIdx); fall back to the caret
+  // position recorded at compositionstart (before the preedit
+  // text existed), e.g. before the first compositionupdate or
+  // when the preedit text is unknown.
   let r = null;
+  let endX = null;
   if (st.composing) {
     if (st.preeditText && typeof el.selectionStart === 'number' && !el.isContentEditable) {
-      const m = st.measureUpTo(el, el.selectionStart - st.preeditText.length);
-      if (m) r = {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight};
+      const idx = st.preeditStartIdx(el, st.preeditText);
+      if (idx !== null) {
+        const m = st.measureUpTo(el, idx);
+        if (m) r = {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight};
+        const me = st.measureUpTo(el, idx + st.preeditText.length);
+        if (me) endX = me.x;
+      }
     }
     if (!r && st.startRect) r = st.startRect;
   }
@@ -1028,12 +1057,15 @@ pub(crate) const CARET_RECT_JS: &str = r#"return (() => {
     if (!m) return {log: drain()};
     r = {x: m.x, y: m.y, w: m.w, h: m.h, vw: window.innerWidth, vh: window.innerHeight};
   }
-  // Also report the caret (the preedit's end while composing) and
-  // the composition flag: the Rust side uses the caret to predict
-  // the new range start the moment a commit arrives, before the
-  // next JS poll can confirm it.
+  // Also report the conversion range's end (ex) while composing:
+  // the caret is at the range's start after a fcitx5 partial
+  // confirm, so the caret x is not the end. The Rust side uses
+  // the range's end to predict the new range start the moment a
+  // commit arrives, before the next JS poll can confirm it.
+  // Outside a composition, ex is the caret, as before.
   const caret = st.measure(el);
-  return {x: r.x, y: r.y, w: r.w, h: r.h, vw: r.vw, vh: r.vh, ex: caret ? caret.x : r.x, co: st.composing ? 1 : 0, log: drain()};
+  const ex = endX !== null ? endX : (caret ? caret.x : r.x);
+  return {x: r.x, y: r.y, w: r.w, h: r.h, vw: r.vw, vh: r.vh, ex: ex, co: st.composing ? 1 : 0, log: drain()};
 })()"#;
 
 /// The video-state script with a synchronous action run on the main

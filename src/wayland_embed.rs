@@ -3796,6 +3796,99 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
                 "JS caret rect after synthetic start with data is {caret_e3:?}, want x 118..130"
             )),
         }
+        // (f) fcitx5 partial confirm: the host IME sends an empty
+        // preedit before the commit, and every preedit carries
+        // cursor (0,0) (caret at the preedit start). After the
+        // partial confirm, Chrome leaves the caret at the
+        // remaining preedit's start (not its end, as in (d)).
+        // The JS must still report the remaining preedit's start
+        // (x ~124) and its end (ex ~144).
+        probe_eval(&driver, "const el=document.getElementById('t'); el.value=''; window.__tvjpProbeLog=[]; return true;").await;
+        server.ime_preedit("漢字".to_string(), 0, 0);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let val_f0 = probe_eval(&driver, "return document.getElementById('t').value;").await;
+        eprintln!("PROBE [input] value after preedit 漢字 (fcitx5 cursor): {val_f0:?} (want \"漢字\")");
+        if val_f0.as_str() != Some("漢字") {
+            failures.push(format!("preedit 漢字 (fcitx5) gave {val_f0:?}, want \"漢字\""));
+        }
+        // fcitx5's partial-confirm sequence, as seen in the
+        // real-desktop IME log: empty preedit, commit, preedit(2),
+        // preedit(1) — four batches, as the GUI forwards the four
+        // egui ImeEvents.
+        server.ime_preedit("".to_string(), -1, -1);
+        server.ime_commit("漢".to_string());
+        server.ime_preedit("漢字".to_string(), 0, 0);
+        server.ime_preedit("字".to_string(), 0, 0);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let comp_log_f = probe_eval(&driver, "return window.__tvjpProbeLog;").await;
+        eprintln!("PROBE [input] composition events (fcitx5): {comp_log_f:?}");
+        let comp_f = probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); return {v: el.value, s: el.selectionStart, e: el.selectionEnd};",
+        )
+        .await;
+        eprintln!("PROBE [input] after fcitx5 partial confirm: {comp_f:?} (want value \"漢字\")");
+        if comp_f.get("v").and_then(|v| v.as_str()) != Some("漢字") {
+            failures.push(format!("fcitx5 partial confirm gave {comp_f:?}, want value \"漢字\""));
+        }
+        let caret_f = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let qx_f = caret_f.get("x").and_then(|v| v.as_f64());
+        let ex_f = caret_f.get("ex").and_then(|v| v.as_f64());
+        let co_f = caret_f.get("co").and_then(|v| v.as_i64());
+        eprintln!("PROBE [input] JS caret rect after fcitx5 partial confirm={caret_f:?} (want x 118..130, ex 138..150, co 1)");
+        match (qx_f, ex_f, co_f) {
+            (Some(x), Some(ex), Some(co))
+                if (118.0..130.0).contains(&x) && (138.0..150.0).contains(&ex) && co == 1 => {}
+            _ => failures.push(format!(
+                "JS caret rect after fcitx5 partial confirm is {caret_f:?}, want x 118..130, ex 138..150, co 1"
+            )),
+        }
+        server.ime_commit("字".to_string());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let val_f1 = probe_eval(&driver, "return document.getElementById('t').value;").await;
+        eprintln!("PROBE [input] value after final commit (fcitx5): {val_f1:?} (want \"漢字\")");
+        if val_f1.as_str() != Some("漢字") {
+            failures.push(format!("final commit (fcitx5) gave {val_f1:?}, want \"漢字\""));
+        }
+
+        // (f2) synthetic caret at the preedit start: the DOM is
+        // put in the post-partial-confirm state by hand (value
+        // "漢字", caret at the start of the remaining preedit
+        // "字"), then a synthetic compositionstart and a synthetic
+        // `input` (insertCompositionText, data "字") are
+        // dispatched. The JS must report the remaining preedit's
+        // start (x ~124) and its end (ex ~144): the caret-at-start
+        // case the fcitx5 flow produces, which the old
+        // caret-minus-preedit-length recomputation got wrong
+        // (x ~104).
+        probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); el.value='漢字'; el.selectionStart=1; el.selectionEnd=1; window.__tvjpProbeLog=[]; return true;",
+        )
+        .await;
+        probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); el.dispatchEvent(new CompositionEvent('compositionstart', {data: ''})); return true;",
+        )
+        .await;
+        probe_eval(
+            &driver,
+            "const el=document.getElementById('t'); el.dispatchEvent(new InputEvent('input', {inputType: 'insertCompositionText', data: '字'})); return true;",
+        )
+        .await;
+        let caret_f2 = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+        let qx_f2 = caret_f2.get("x").and_then(|v| v.as_f64());
+        let ex_f2 = caret_f2.get("ex").and_then(|v| v.as_f64());
+        let co_f2 = caret_f2.get("co").and_then(|v| v.as_i64());
+        eprintln!("PROBE [input] JS caret rect, synthetic caret at preedit start={caret_f2:?} (want x 118..130, ex 138..150, co 1)");
+        match (qx_f2, ex_f2, co_f2) {
+            (Some(x), Some(ex), Some(co))
+                if (118.0..130.0).contains(&x) && (138.0..150.0).contains(&ex) && co == 1 => {}
+            _ => failures.push(format!(
+                "JS caret rect, synthetic caret at preedit start is {caret_f2:?}, want x 118..130, ex 138..150, co 1"
+            )),
+        }
+
         probe_eval(
             &driver,
             "const el=document.getElementById('t'); el.dispatchEvent(new CompositionEvent('compositionend', {data: ''})); el.value=''; return true;",
