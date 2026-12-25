@@ -5605,4 +5605,143 @@ mod tests {
         assert_eq!(again, path);
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    /// Chrome crash recovery (3-3): kill chromedriver, and the
+    /// driver thread's health check must report the backend dead
+    /// (`running == false` + `last_error`, driver thread gone),
+    /// after which a fresh backend starts and drives Chrome again.
+    /// This is the driver-side half of the restart path; the GUI
+    /// half (the play/stop toggle becoming a restart button) is
+    /// verified by hand in nested weston, not here.
+    /// Ignored by default: needs google-chrome + chromedriver
+    /// (headless, no display) and kills a real chromedriver.
+    /// Run with:
+    ///   cargo test --release -- --ignored chrome_lifecycle_chromedriver_kill_restart
+    #[test]
+    #[ignore]
+    fn chrome_lifecycle_chromedriver_kill_restart() {
+        assert!(
+            available(),
+            "selenium-chrome backend unavailable (need google-chrome + chromedriver)"
+        );
+        let profile = std::env::temp_dir().join(format!(
+            "tvjp-chrome-lifecycle-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&profile);
+        let mut backend = ChromeBackend::start_headless_with_profile(profile.clone())
+            .expect("ChromeBackend::start");
+        // Open a session so the health check also watches the
+        // Chrome process, and prove the session answers eval.
+        backend.navigate("about:blank", None);
+        wait_eval_two(&backend, Duration::from_secs(30));
+        // chromedriver is a direct child of this test process.
+        let cd_pid = find_child_chromedriver_pid();
+        eprintln!("chromedriver pid: {cd_pid}");
+        unsafe {
+            assert_eq!(libc::kill(cd_pid as libc::pid_t, libc::SIGKILL), 0);
+        }
+        // The health check (500 ms tick, 3 consecutive failures)
+        // must report death within ~20 s.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let st = backend.state();
+            if !st.running && st.last_error.is_some() {
+                eprintln!("death detected: {:?}", st.last_error);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "health check did not report chromedriver death in 20 s (state: {st:?})"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // The driver thread must end on its own (it kills the
+        // leftover Chrome processes and reaps chromedriver).
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while backend.thread_alive() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "driver thread did not exit in 20 s after chromedriver death"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // close() after death must return (bounded join).
+        backend.close();
+        // Restart: a fresh backend on the same profile dir must
+        // come up and drive Chrome again.
+        let mut backend2 = ChromeBackend::start_headless_with_profile(profile.clone())
+            .expect("restart start");
+        assert!(
+            backend2.state().running,
+            "restarted backend is not running"
+        );
+        backend2.navigate("about:blank", None);
+        wait_eval_two(&backend2, Duration::from_secs(30));
+        backend2.close();
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    /// Poll `eval("return 1+1")` until it returns 2 (up to
+    /// `budget`): the session is up and answers.
+    fn wait_eval_two(backend: &ChromeBackend, budget: Duration) {
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            match backend.eval("return 1+1", Duration::from_secs(10)) {
+                Ok(v) => {
+                    assert_eq!(v.as_i64(), Some(2), "eval 1+1 returned {v}");
+                    return;
+                }
+                Err(e) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "eval 1+1 never succeeded in {budget:?}: {e:#}"
+                    );
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+    }
+
+    /// PID of the chromedriver process spawned by this test
+    /// process (a direct child whose cmdline mentions
+    /// chromedriver). Panics when none (or more than one) is
+    /// found.
+    fn find_child_chromedriver_pid() -> u32 {
+        let me = std::process::id();
+        let mut found = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            panic!("/proc unavailable");
+        };
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_str().unwrap_or("").parse::<u32>() else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            // Fields after comm: state(3) ppid(4) ...
+            let mut fields = rest.split_whitespace();
+            let _state = fields.next();
+            let ppid = fields.next().and_then(|s| s.parse::<u32>().ok());
+            if ppid != Some(me) {
+                continue;
+            }
+            let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{pid}/cmdline")) else {
+                continue;
+            };
+            if cmdline.contains("chromedriver") {
+                found.push(pid);
+            }
+        }
+        assert_eq!(
+            found.len(),
+            1,
+            "expected exactly one child chromedriver, found {found:?}"
+        );
+        found[0]
+    }
 }

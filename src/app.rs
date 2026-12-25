@@ -892,14 +892,11 @@ impl ViewerApp {
         };
         let st = chrome.state();
         #[cfg(feature = "wayland")]
-        let wayland_gone = chrome
-            .embedded_server()
-            .is_some_and(|s| s.client_gone());
+        let wayland_gone = chrome.embedded_server().is_some_and(|s| s.client_gone());
         #[cfg(not(feature = "wayland"))]
         let wayland_gone = false;
-        let dead = (!st.running && st.last_error.is_some())
-            || !chrome.thread_alive()
-            || wayland_gone;
+        let dead =
+            (!st.running && st.last_error.is_some()) || !chrome.thread_alive() || wayland_gone;
         if !dead {
             self.chrome_dead = false;
             return;
