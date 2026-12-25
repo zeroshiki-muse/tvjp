@@ -583,11 +583,14 @@ fn save_png_inner(
     encoder.send_frame(&frame)?;
     encoder.send_eof()?;
     let mut packet = ffmpeg::Packet::empty();
-    while encoder.receive_packet(&mut packet).is_ok() {
+    // One frame was sent, so at most one packet comes back; a
+    // `while` here never loops (clippy::never_loop), so use `if`.
+    // Behaviour is unchanged: the old loop broke unconditionally
+    // after its first iteration.
+    if encoder.receive_packet(&mut packet).is_ok() {
         if let Some(data) = packet.data() {
             std::fs::write(&path, data).with_context(|| format!("write {path}"))?;
         }
-        break;
     }
     Ok(())
 }
