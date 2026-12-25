@@ -42,6 +42,8 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
+          # clippy is needed by the clippy step below.
+          components: clippy
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
       - name: cargo test (default features)
@@ -57,3 +59,22 @@ jobs:
         # channels.toml is found via the cwd search; from python/
         # it would fall through to the system copy (absent here).
         run: TVJP_LIB_PATH=target/release/libtvjp.so python3 python/check_api.py
+      - name: cargo clippy
+        # clippy deny-by-default lints (e.g. not_unsafe_ptr_arg_deref
+        # in Rust 1.100) fail the build; warnings do not.
+        run: cargo clippy --workspace --release --all-targets
+      - name: Dependency vulnerability check (cargo audit)
+        # rustsec/audit-check runs `cargo audit` against the
+        # RustSec advisory database using Cargo.lock. Chosen over
+        # cargo-deny because it needs no extra configuration file
+        # for a plain advisory check and is the official action
+        # maintained by the RustSec team (the same team that
+        # curates the database).
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check optional backends compile (cef, servo)
+        # Opt-in backends: compile check only, no tests. The CEF
+        # crate downloads the CEF runtime at build time, so this is
+        # the slowest step in the job.
+        run: cargo check -p tvjp --release --features cef,servo
