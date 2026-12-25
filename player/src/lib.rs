@@ -19,6 +19,13 @@
 //! forwarder had to be detached, in which case the caller leaks it
 //! rather than risking a use-after-free).
 //!
+//! The player handle itself is a raw pointer into an
+//! `Arc<TvPlayer>` (no global registry): each call reconstructs
+//! the `Arc` and holds a clone for its duration, so
+//! `tv_player_stats` racing `tv_player_stop` is safe. `stop` must
+//! still be called at most once per handle; after it returns, the
+//! handle must not be used again.
+//!
 //! Panics never cross the boundary: every exported function and every
 //! callback invocation is wrapped in `catch_unwind`.
 //!
@@ -144,13 +151,60 @@ unsafe impl Sync for Ctx {}
 
 /// A running decode: the decode thread plus two forwarder threads that
 /// turn channel events into C callbacks.
+///
+/// Ownership: the C handle is a raw pointer into an `Arc<TvPlayer>`
+/// (`tv_player_start` hands out `Arc::into_raw`; `tv_player_stop`
+/// takes that one reference back with `Arc::from_raw`). No global
+/// registry: the player lives exactly as long as the caller's handle
+/// plus any in-flight calls' clones. The thread handles sit behind
+/// `Mutex`es so `stop` can take them through the shared `Arc`;
+/// `stop_flag` / `stats` are already shared (`Arc`) with the decode
+/// thread. `stop` closes idempotently (taking a handle a second
+/// time yields `None`), but must still be called at most once per
+/// handle (as with `free`).
 pub struct TvPlayer {
     stop_flag: Arc<AtomicBool>,
     stats: Arc<Mutex<PlayerStats>>,
-    decode_handle: Option<JoinHandle<()>>,
-    event_fwd: Option<JoinHandle<()>>,
-    audio_fwd: Option<JoinHandle<()>>,
+    decode_handle: Mutex<Option<JoinHandle<()>>>,
+    event_fwd: Mutex<Option<JoinHandle<()>>>,
+    audio_fwd: Mutex<Option<JoinHandle<()>>>,
     ctx: *mut c_void,
+}
+
+// `TvPlayer` crosses threads inside `Arc`s (the C handle, and the
+// clones in-flight calls hold). Sound: every mutable field is
+// behind a `Mutex` / `AtomicBool`; `ctx` is only read after
+// construction (returned by `stop`), never written, and the
+// pointed-to caller data outlives the player by contract. The
+// decode / forwarder threads never touch the struct itself — they
+// hold their own `Arc` clones of `stop_flag` / `stats` and the
+// channel ends.
+unsafe impl Send for TvPlayer {}
+unsafe impl Sync for TvPlayer {}
+
+/// Reconstruct the player `Arc` for the duration of one FFI call
+/// (same pattern as `session_arc` in the main crate's `ffi.rs`):
+/// the C handle is a raw pointer into an `Arc<TvPlayer>`.
+/// `Arc::from_raw` takes the caller's reference back, `clone`
+/// takes a second one for this call, and the reconstructed `Arc`
+/// is forgotten so the caller's reference stays owned by the
+/// handle. Returns `None` for a NULL handle. A handle whose
+/// `stop` already returned (and whose last reference is gone) is
+/// dangling: using it is undefined behaviour, as with `free`.
+fn player_arc(player: *const TvPlayer) -> Option<Arc<TvPlayer>> {
+    if player.is_null() {
+        return None;
+    }
+    // SAFETY: `player` came from `tv_player_start`
+    // (`Arc::into_raw`) and is still live: either the caller
+    // still owns its reference, or an in-flight call holds a
+    // clone. `from_raw` + `clone` + `forget` is refcount-neutral.
+    unsafe {
+        let arc = Arc::from_raw(player);
+        let cloned = Arc::clone(&arc);
+        std::mem::forget(arc);
+        Some(cloned)
+    }
 }
 
 fn forward_event(cbs: &TvPlayerCallbacks, ctx: Ctx, ev: Ev) {
@@ -257,7 +311,7 @@ pub extern "C" fn tv_player_abi_version() -> u32 {
 /// library (see `tv_player_stop`). Returns null on failure (the caller
 /// keeps ownership of `ctx` then).
 #[no_mangle]
-pub extern "C" fn tv_player_start(
+pub unsafe extern "C" fn tv_player_start(
     ts_url: *const c_char,
     audio_rate: u32,
     audio_channels: u16,
@@ -348,22 +402,28 @@ fn tv_player_start_inner(
             }
         }
     });
-    Box::into_raw(Box::new(TvPlayer {
+    Arc::into_raw(Arc::new(TvPlayer {
         stop_flag,
         stats,
-        decode_handle: Some(decode_handle),
-        event_fwd: Some(event_fwd),
-        audio_fwd: Some(audio_fwd),
+        decode_handle: Mutex::new(Some(decode_handle)),
+        event_fwd: Mutex::new(Some(event_fwd)),
+        audio_fwd: Mutex::new(Some(audio_fwd)),
         ctx,
-    }))
+    })) as *mut TvPlayer
 }
 
 /// Stop a player. Returns the `ctx` passed to `tv_player_start` so the
 /// caller can free it, or null when the decode thread or a forwarder had
 /// to be detached (then the caller must leak `ctx`: the detached thread
-/// may still call back into it).
+/// may still call back into it). NULL-safe. The close is idempotent
+/// (a second stop on a still-live handle finds no thread handles and
+/// returns the ctx again), but `stop` must be called at most once per
+/// handle: it takes ownership of the caller's `Arc` reference, so a
+/// second `stop` after the first one returned is a double-free
+/// (undefined behaviour, as with `free`); the in-process caller
+/// (`Player::stop`) enforces this by taking its handle.
 #[no_mangle]
-pub extern "C" fn tv_player_stop(player: *mut TvPlayer) -> *mut c_void {
+pub unsafe extern "C" fn tv_player_stop(player: *mut TvPlayer) -> *mut c_void {
     let r = catch_unwind(AssertUnwindSafe(|| tv_player_stop_inner(player)));
     match r {
         Ok(p) => p,
@@ -375,10 +435,19 @@ fn tv_player_stop_inner(player: *mut TvPlayer) -> *mut c_void {
     if player.is_null() {
         return std::ptr::null_mut();
     }
-    let mut p = unsafe { Box::from_raw(player) };
+    // SAFETY: `player` came from `tv_player_start` and has not
+    // been stopped before; this takes ownership of the caller's
+    // Arc reference. In-flight `tv_player_stats` calls hold their
+    // own clones, so the player lives until they return.
+    let p = unsafe { Arc::from_raw(player) };
     p.stop_flag.store(true, Ordering::SeqCst);
     let mut joined = false;
-    if let Some(handle) = p.decode_handle.take() {
+    if let Some(handle) = p
+        .decode_handle
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
         // Same 5 s detach rule as the old in-process Player::stop: the
         // decode thread can be stuck opening a FIFO whose writer died.
         if join_timeout(handle, 5) {
@@ -388,10 +457,13 @@ fn tv_player_stop_inner(player: *mut TvPlayer) -> *mut c_void {
         }
     }
     if !joined {
-        // Do not free ctx: the detached thread may still call back.
-        // Forgetting the handle also detaches the forwarder threads;
-        // they exit once the decode thread drops its channel senders.
-        std::mem::forget(p);
+        // Do not return ctx: the detached thread may still call
+        // back into it. Dropping the Arc here only drops the
+        // caller's reference (the decode thread holds its own
+        // `stop_flag` / `stats` clones), and dropping the
+        // forwarder handles detaches those threads — as before,
+        // when the whole struct was forgotten; they exit once the
+        // decode thread drops its channel senders.
         return std::ptr::null_mut();
     }
     // The decode thread dropped its senders, so the forwarders see the
@@ -405,20 +477,29 @@ fn tv_player_stop_inner(player: *mut TvPlayer) -> *mut c_void {
     // was exactly this detach warning). Return null instead, like the
     // decode-detach path above; the caller leaks the ctx.
     let mut fwd_ok = true;
-    if let Some(h) = p.event_fwd.take() {
+    if let Some(h) = p
+        .event_fwd
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
         if !join_timeout(h, 2) {
             log::warn!("event forwarder did not exit in 2s, detaching");
             fwd_ok = false;
         }
     }
-    if let Some(h) = p.audio_fwd.take() {
+    if let Some(h) = p
+        .audio_fwd
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
         if !join_timeout(h, 2) {
             log::warn!("audio forwarder did not exit in 2s, detaching");
             fwd_ok = false;
         }
     }
     if !fwd_ok {
-        std::mem::forget(p);
         return std::ptr::null_mut();
     }
     LOGGER.clear(p.ctx);
@@ -426,22 +507,28 @@ fn tv_player_stop_inner(player: *mut TvPlayer) -> *mut c_void {
 }
 
 /// Read current decode stats. Returns false on a null argument.
+/// Safe to call concurrently with `tv_player_stop`: the stats live
+/// in an `Arc` shared with the decode thread, and the call holds
+/// its own `Arc` clone of the player, so a racing `stop` cannot
+/// free the player under it. (After `stop` has returned and freed
+/// the handle, the handle must not be used — as with `free` —
+/// unless another reference keeps it alive.)
 #[no_mangle]
-pub extern "C" fn tv_player_stats(player: *const TvPlayer, out: *mut TvPlayerStats) -> bool {
+pub unsafe extern "C" fn tv_player_stats(player: *const TvPlayer, out: *mut TvPlayerStats) -> bool {
     if player.is_null() || out.is_null() {
         return false;
     }
     let r = catch_unwind(AssertUnwindSafe(|| {
-        let p = unsafe { &*player };
+        let Some(p) = player_arc(player) else {
+            return;
+        };
         let st = p.stats.lock().unwrap();
-        unsafe {
-            *out = TvPlayerStats {
-                packets: st.packets,
-                video_frames: st.video_frames,
-                audio_frames: st.audio_frames,
-                dropped: st.dropped,
-            };
-        }
+        *out = TvPlayerStats {
+            packets: st.packets,
+            video_frames: st.video_frames,
+            audio_frames: st.audio_frames,
+            dropped: st.dropped,
+        };
     }));
     r.is_ok()
 }
@@ -449,7 +536,7 @@ pub extern "C" fn tv_player_stats(player: *const TvPlayer, out: *mut TvPlayerSta
 /// Encode one RGB24 frame as a PNG file (via the ffmpeg PNG encoder).
 /// Returns 0 on success, -1 on failure.
 #[no_mangle]
-pub extern "C" fn tv_save_png(
+pub unsafe extern "C" fn tv_save_png(
     rgb: *const u8,
     rgb_len: usize,
     width: u32,
@@ -532,5 +619,106 @@ mod tests {
     fn callbacks_struct_size() {
         assert_eq!(std::mem::size_of::<TvPlayerCallbacks>(), 7 * 8);
         assert_eq!(std::mem::size_of::<TvPlayerStats>(), 4 * 8);
+    }
+
+    /// `on_error` callback for the tests below: the decode thread
+    /// reports a failed open through it. `ctx` points at an
+    /// `AtomicBool` owned by the test.
+    extern "C" fn test_on_error(ctx: *mut c_void, _msg: *const u8, _len: usize) {
+        if !ctx.is_null() {
+            let seen = unsafe { &*(ctx as *const AtomicBool) };
+            seen.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Start a player on a URL that fails fast (no such file), so
+    /// the decode thread exits at once and `stop` can join it.
+    /// `seen` is set by the `on_error` callback; the returned ctx
+    /// is `seen` itself (stack-owned by the caller: do not free).
+    fn started_player(seen: &AtomicBool) -> (*mut TvPlayer, *mut c_void) {
+        let ctx = seen as *const AtomicBool as *mut c_void;
+        let cbs = TvPlayerCallbacks {
+            on_stream_info: None,
+            on_video_frame: None,
+            on_audio: None,
+            on_service_info: None,
+            on_finished: None,
+            on_error: Some(test_on_error),
+            on_log: None,
+        };
+        let url = std::ffi::CString::new("/nonexistent/tvjp-player-test.ts").unwrap();
+        let raw = unsafe { tv_player_start(url.as_ptr(), 48000, 2, 0, 0, &cbs, ctx) };
+        assert!(!raw.is_null());
+        for _ in 0..100 {
+            if seen.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            seen.load(Ordering::SeqCst),
+            "decode thread did not report its open error"
+        );
+        (raw, ctx)
+    }
+
+    /// Hold one extra `Arc` reference to a live handle, as an
+    /// in-flight call's clone would. The raw handle keeps owning
+    /// its own reference.
+    fn hold_clone(raw: *mut TvPlayer) -> Arc<TvPlayer> {
+        let tmp = unsafe { Arc::from_raw(raw) };
+        let cloned = Arc::clone(&tmp);
+        std::mem::forget(tmp);
+        cloned
+    }
+
+    #[test]
+    fn stop_returns_ctx_and_stats_after_stop_is_safe() {
+        // The old `Box::from_raw` stop freed the player under any
+        // in-flight `stats` call; with the Arc handle the player
+        // survives until the in-flight call's clone drops.
+        let seen = AtomicBool::new(false);
+        let (raw, ctx) = started_player(&seen);
+        let held = hold_clone(raw);
+        let mut out = TvPlayerStats::default();
+        assert!(unsafe { tv_player_stats(raw, &mut out) });
+        let ret = unsafe { tv_player_stop(raw) };
+        assert_eq!(ret, ctx);
+        // The held clone keeps the player alive: stats after stop
+        // still reads the final stats instead of freed memory.
+        assert!(unsafe { tv_player_stats(raw, &mut out) });
+        drop(held);
+    }
+
+    #[test]
+    fn concurrent_stats_and_stop_do_not_crash() {
+        // Threads hammer `tv_player_stats` on one handle while the
+        // main thread stops it: every call must return true, never
+        // a crash or a torn read. The test's clone keeps the
+        // allocation alive, as an in-flight call's clone would.
+        let seen = AtomicBool::new(false);
+        let (raw, ctx) = started_player(&seen);
+        let held = hold_clone(raw);
+        let raw_usize = raw as usize;
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let b = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                let raw = raw_usize as *const TvPlayer;
+                b.wait();
+                for _ in 0..50 {
+                    let mut out = TvPlayerStats::default();
+                    assert!(unsafe { tv_player_stats(raw, &mut out) });
+                }
+            }));
+        }
+        barrier.wait();
+        let ret = unsafe { tv_player_stop(raw) };
+        assert_eq!(ret, ctx);
+        for t in threads {
+            t.join().expect("stats thread panicked");
+        }
+        drop(held);
     }
 }
