@@ -15,11 +15,11 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioMode;
-use url::Url;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use url::Url;
 
 /// Read an environment variable under its new `TVJP_*` name, falling
 /// back to the old `TV_VIEWER_*` name so settings made before the
@@ -346,7 +346,8 @@ impl Config {
         } else if self.freq_correction_ppm.abs() > Self::PPM_WARN_ABS {
             warnings.push(format!(
                 "freq_correction_ppm {} is extreme (|ppm| > {}); tuned frequencies will be far off",
-                self.freq_correction_ppm, Self::PPM_WARN_ABS
+                self.freq_correction_ppm,
+                Self::PPM_WARN_ABS
             ));
         }
         if !Self::GUARD_INTERVALS.contains(&self.guard_interval) {
@@ -415,7 +416,10 @@ impl Config {
             } else if !(Self::FREQ_MHZ_MIN..=Self::FREQ_MHZ_MAX).contains(&c.freq_mhz) {
                 warnings.push(format!(
                     "channel {} freq_mhz {} MHz is outside the terrestrial band {}-{} MHz",
-                    c.id, c.freq_mhz, Self::FREQ_MHZ_MIN, Self::FREQ_MHZ_MAX
+                    c.id,
+                    c.freq_mhz,
+                    Self::FREQ_MHZ_MIN,
+                    Self::FREQ_MHZ_MAX
                 ));
             }
             if c.freq_mhz.is_finite() && self.freq_correction_ppm.is_finite() {
@@ -755,10 +759,9 @@ impl Config {
             CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         let write_result = (|| -> Result<()> {
-            fs::write(&tmp, text)
-                .with_context(|| format!("cannot write {}", tmp.display()))?;
-            let f = fs::File::open(&tmp)
-                .with_context(|| format!("cannot open {}", tmp.display()))?;
+            fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
+            let f =
+                fs::File::open(&tmp).with_context(|| format!("cannot open {}", tmp.display()))?;
             f.sync_all()
                 .with_context(|| format!("cannot sync {}", tmp.display()))?;
             Ok(())
@@ -790,9 +793,8 @@ impl Config {
                 );
             }
         }
-        fs::rename(&tmp, path).with_context(|| {
-            format!("cannot rename {} to {}", tmp.display(), path.display())
-        })?;
+        fs::rename(&tmp, path)
+            .with_context(|| format!("cannot rename {} to {}", tmp.display(), path.display()))?;
         // Sync the directory so the rename itself is durable.
         #[cfg(unix)]
         {
@@ -906,7 +908,10 @@ impl Config {
             }
             // Insert any missing line after the `audio_mode` line, else
             // after the `hwaccel` line, else at the end.
-            for (done, want) in [(&mut done_volume, &want_volume), (&mut done_muted, &want_muted)] {
+            for (done, want) in [
+                (&mut done_volume, &want_volume),
+                (&mut done_muted, &want_muted),
+            ] {
                 if *done {
                     continue;
                 }
@@ -1322,37 +1327,37 @@ mod tests {
         // must not silently become 0 Hz at the receiver.
         cfg.channel[0].freq_mhz = f64::NAN;
         let w = cfg.validate();
-        assert!(w.iter().any(|s| s.contains("ch18") && s.contains("not finite")), "{w:?}");
+        assert!(warns_about_both(&w, "ch18", "not finite"));
         // Out of band, negative, and infinite all warn.
         cfg.channel[0].freq_mhz = 100.0;
-        assert!(cfg.validate().iter().any(|s| s.contains("outside the terrestrial band")), "{:?}", cfg.validate());
+        assert!(warns_about(&cfg.validate(), "outside the terrestrial band"));
         cfg.channel[0].freq_mhz = -557.142857;
-        assert!(cfg.validate().iter().any(|s| s.contains("outside the terrestrial band")), "{:?}", cfg.validate());
+        assert!(warns_about(&cfg.validate(), "outside the terrestrial band"));
         cfg.channel[0].freq_mhz = f64::INFINITY;
-        assert!(cfg.validate().iter().any(|s| s.contains("not finite")), "{:?}", cfg.validate());
+        assert!(warns_about(&cfg.validate(), "not finite"));
         // A ppm so extreme the tuned frequency goes negative warns.
         cfg.channel[0].freq_mhz = 557.142857;
         cfg.freq_correction_ppm = -2_000_000.0;
-        assert!(cfg.validate().iter().any(|s| s.contains("tuned frequency")), "{:?}", cfg.validate());
+        assert!(warns_about(&cfg.validate(), "tuned frequency"));
         // Non-finite ppm warns on its own.
         cfg.freq_correction_ppm = f64::NAN;
-        assert!(cfg.validate().iter().any(|s| s.contains("freq_correction_ppm")), "{:?}", cfg.validate());
+        assert!(warns_about(&cfg.validate(), "freq_correction_ppm"));
     }
 
     #[test]
     fn validate_warns_on_bad_guard_interval_and_delay() {
         let mut cfg = neighbour_test_config();
         cfg.guard_interval = 0.5;
-        assert!(cfg.validate().iter().any(|s| s.contains("guard_interval")), "{:?}", cfg.validate());
+        assert!(warns_about(&cfg.validate(), "guard_interval"));
         for ok in [0.03125, 0.0625, 0.125, 0.25] {
             cfg.guard_interval = ok;
-            assert!(!cfg.validate().iter().any(|s| s.contains("guard_interval")), "{:?}", cfg.validate());
+            assert!(!warns_about(&cfg.validate(), "guard_interval"));
         }
         cfg.guard_interval = 0.125;
         cfg.audio_delay_ms = Some(60_000);
-        assert!(cfg.validate().iter().any(|s| s.contains("audio_delay_ms")), "{:?}", cfg.validate());
+        assert!(warns_about(&cfg.validate(), "audio_delay_ms"));
         cfg.audio_delay_ms = Some(100);
-        assert!(!cfg.validate().iter().any(|s| s.contains("audio_delay_ms")), "{:?}", cfg.validate());
+        assert!(!warns_about(&cfg.validate(), "audio_delay_ms"));
     }
 
     #[test]
@@ -1365,7 +1370,7 @@ mod tests {
             freq_mhz: 557.142857,
             genre: None,
         });
-        assert!(cfg.validate().iter().any(|s| s.contains("duplicate channel id")), "{:?}", cfg.validate());
+        assert!(warns_about(&cfg.validate(), "duplicate channel id"));
         // Duplicate across the 1seg / web lists.
         cfg.channel.pop();
         cfg.web.push(WebChannel {
@@ -1377,13 +1382,17 @@ mod tests {
             genre: None,
             click_css: None,
         });
-        assert!(cfg.validate().iter().any(|s| s.contains("duplicate channel id")), "{:?}", cfg.validate());
+        assert!(warns_about(&cfg.validate(), "duplicate channel id"));
         // Unknown genre (typo) warns on both kinds of channel.
         cfg.web.pop();
         cfg.channel[0].genre = Some("にゅーす".to_string());
         cfg.web[0].genre = Some("newz".to_string());
         let w = cfg.validate();
-        assert_eq!(w.iter().filter(|s| s.contains("unknown genre")).count(), 2, "{w:?}");
+        assert_eq!(
+            w.iter().filter(|s| s.contains("unknown genre")).count(),
+            2,
+            "{w:?}"
+        );
     }
 
     #[test]
@@ -1394,9 +1403,9 @@ mod tests {
         cfg.web[2].url = "https://example.com/ok".to_string();
         cfg.web[2].backend = Some("bogus-backend".to_string());
         let w = cfg.validate();
-        assert!(w.iter().any(|s| s.contains("abema-news") && s.contains("not a valid URL")), "{w:?}");
-        assert!(w.iter().any(|s| s.contains("nhkone") && s.contains("unsupported scheme")), "{w:?}");
-        assert!(w.iter().any(|s| s.contains("rchannel-47") && s.contains("unknown backend")), "{w:?}");
+        assert!(warns_about_both(&w, "abema-news", "not a valid URL"));
+        assert!(warns_about_both(&w, "nhkone", "unsupported scheme"));
+        assert!(warns_about_both(&w, "rchannel-47", "unknown backend"));
         // http is fine, and so is a URL with a query string.
         cfg.web[0].url = "http://example.com/".to_string();
         cfg.web[1].url = "https://example.com/?a=b".to_string();
@@ -1424,13 +1433,13 @@ mod tests {
         // The out-of-band frequency has no safe default: warned
         // about, left untouched.
         assert_eq!(cfg.channel[0].freq_mhz, 100.0);
-        assert!(w.iter().any(|s| s.contains("volume") && s.contains("clamped")), "{w:?}");
-        assert!(w.iter().any(|s| s.contains("audio_mode")), "{w:?}");
-        assert!(w.iter().any(|s| s.contains("guard_interval")), "{w:?}");
-        assert!(w.iter().any(|s| s.contains("hwaccel")), "{w:?}");
-        assert!(w.iter().any(|s| s.contains("backend")), "{w:?}");
-        assert!(w.iter().any(|s| s.contains("freq_correction_ppm")), "{w:?}");
-        assert!(w.iter().any(|s| s.contains("outside the terrestrial band")), "{w:?}");
+        assert!(warns_about_both(&w, "volume", "clamped"));
+        assert!(warns_about(&w, "audio_mode"));
+        assert!(warns_about(&w, "guard_interval"));
+        assert!(warns_about(&w, "hwaccel"));
+        assert!(warns_about(&w, "backend"));
+        assert!(warns_about(&w, "freq_correction_ppm"));
+        assert!(warns_about(&w, "outside the terrestrial band"));
         // A second sanitize is a no-op for the fixed values.
         let w2 = cfg.sanitize();
         assert_eq!(w2.len(), 1, "{w2:?}");
@@ -1443,7 +1452,7 @@ mod tests {
         cfg.volume = Some(f32::NAN);
         let w = cfg.sanitize();
         assert_eq!(cfg.volume, None);
-        assert!(w.iter().any(|s| s.contains("volume") && s.contains("not finite")), "{w:?}");
+        assert!(warns_about_both(&w, "volume", "not finite"));
     }
 
     #[test]
@@ -1477,6 +1486,16 @@ mod tests {
         assert_eq!(cfg.validate().len(), 1);
     }
 
+    /// True when any warning contains `needle`.
+    fn warns_about(warnings: &[String], needle: &str) -> bool {
+        warnings.iter().any(|w| w.contains(needle))
+    }
+
+    /// True when one warning contains both `a` and `b`.
+    fn warns_about_both(warnings: &[String], a: &str, b: &str) -> bool {
+        warnings.iter().any(|w| w.contains(a) && w.contains(b))
+    }
+
     fn no_temp_files_left(dir: &Path) -> bool {
         fs::read_dir(dir)
             .unwrap()
@@ -1506,12 +1525,16 @@ mod tests {
         s.write(&p, before);
         // Invalid TOML must never replace a good config.
         let err = Config::write_atomic(&p, "this is not = valid toml [[[\n").unwrap_err();
-        assert!(err.to_string().contains("refusing to write invalid"), "{err:#}");
+        assert!(
+            err.to_string().contains("refusing to write invalid"),
+            "{err:#}"
+        );
         assert_eq!(fs::read_to_string(&p).unwrap(), before);
         assert!(no_temp_files_left(&s.cwd()));
         // A semantically broken config is still written (validate
         // only warns), but the file stays parseable.
-        let bad_freq = "hwaccel = \"none\"\n[[channel]]\nid = \"ch27\"\nname = \"NHK\"\nfreq_mhz = 999.0\n";
+        let bad_freq =
+            "hwaccel = \"none\"\n[[channel]]\nid = \"ch27\"\nname = \"NHK\"\nfreq_mhz = 999.0\n";
         Config::write_atomic(&p, bad_freq).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), bad_freq);
         assert!(no_temp_files_left(&s.cwd()));
@@ -1527,8 +1550,10 @@ mod tests {
             &p,
             "hwaccel = \"none\"\n[[channel]]\nid = \"ch27\"\nname = \"NHK\"\nfreq_mhz = 557.142857\n",
         );
-        s.write(&s.cwd().join(".channels.toml.tmp-123-0"), "garbage [[[
-");
+        s.write(
+            &s.cwd().join(".channels.toml.tmp-123-0"),
+            "garbage [[[\n",
+        );
         let cfg = Config::load(&p).unwrap();
         assert_eq!(cfg.channel.len(), 1);
         // The next atomic write still succeeds with a stale temp

@@ -193,11 +193,10 @@ fn run_refresh_inner(config_path: &Path) -> Result<(String, Arc<Config>)> {
         // The whole re-read + merge + atomic write holds the lock,
         // but the minutes-long fetch above did not.
         let sections = applied;
-        Config::atomic_update(config_path, |current| {
-            apply_sections(current, &sections)
-        })?;
+        Config::atomic_update(config_path, |current| apply_sections(current, &sections))?;
     }
-    let config = Arc::new(Config::load_validated(config_path).context("cannot reload channels.toml")?);
+    let config =
+        Arc::new(Config::load_validated(config_path).context("cannot reload channels.toml")?);
     let mut summary = format!("チャンネル更新: {}", notes.join(" / "));
     // Every section failed because the driver never came up (e.g. a
     // broken chromedriver): say so and point at the remedy instead
@@ -1643,10 +1642,7 @@ mod tests {
         let current = "volume = 0.50\n# BEGIN ABEMA\nold\n# END ABEMA\n";
         let sections = vec![("ABEMA".to_string(), "new\n".to_string())];
         let out = apply_sections(current, &sections).unwrap();
-        assert_eq!(
-            out,
-            "volume = 0.50\n# BEGIN ABEMA\n\nnew\n# END ABEMA\n"
-        );
+        assert_eq!(out, "volume = 0.50\n# BEGIN ABEMA\n\nnew\n# END ABEMA\n");
         // Applying to the stale text gives the same section with
         // the old volume (the caller re-reads, so this path is
         // only a sanity check on the helper itself).
