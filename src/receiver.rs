@@ -21,11 +21,15 @@
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::config::{Channel, Config};
 
@@ -142,8 +146,12 @@ pub struct Rx1segReceiver {
     config: Arc<Config>,
     child: Option<Child>,
     fifo: Option<PathBuf>,
+    /// Private 0700 directory holding `fifo` (removed by `stop()`).
+    fifo_dir: Option<PathBuf>,
     locked: Arc<AtomicBool>,
     log_lines: Arc<Mutex<VecDeque<String>>>,
+    /// Drain threads for the child's stdout/stderr, joined by `stop()`.
+    drain_handles: Vec<JoinHandle<()>>,
     counter: u64,
 }
 
@@ -153,8 +161,10 @@ impl Rx1segReceiver {
             config,
             child: None,
             fifo: None,
+            fifo_dir: None,
             locked: Arc::new(AtomicBool::new(false)),
             log_lines: Arc::new(Mutex::new(VecDeque::new())),
+            drain_handles: Vec::new(),
             counter: 0,
         }
     }
@@ -163,7 +173,7 @@ impl Rx1segReceiver {
         stream: R,
         locked: Arc<AtomicBool>,
         log_lines: Arc<Mutex<VecDeque<String>>>,
-    ) {
+    ) -> JoinHandle<()> {
         thread::spawn(move || {
             let reader = BufReader::new(stream);
             for line in reader.lines() {
@@ -173,33 +183,165 @@ impl Rx1segReceiver {
                 } else if line.contains("RX1SEG UNLOCKED") {
                     locked.store(false, Ordering::SeqCst);
                 }
-                let mut log = log_lines.lock().unwrap();
+                let mut log = lock_or_recover(&log_lines);
                 log.push_back(line);
                 while log.len() > 30 {
                     log.pop_front();
                 }
             }
-        });
+        })
     }
+
+    /// Allocate a fresh private directory `/tmp/tvjp-<pid>-<counter>/`
+    /// (mode 0700) for this receiver's FIFO. `create_dir` fails with
+    /// EEXIST when the name is already taken, so a pre-planted path
+    /// can neither be followed nor DoS `start()`: we just retry with
+    /// the next counter.
+    fn create_fifo_dir(&mut self) -> Result<PathBuf> {
+        for _ in 0..100 {
+            self.counter += 1;
+            let dir = std::env::temp_dir()
+                .join(format!("tvjp-{}-{}", std::process::id(), self.counter));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    // create_dir's mode is masked by the umask; force
+                    // 0700, then verify (type + owner + mode).
+                    let _ = std::fs::set_permissions(
+                        &dir,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                    match verify_private_dir(&dir) {
+                        Ok(()) => return Ok(dir),
+                        Err(e) => {
+                            let _ = std::fs::remove_dir(&dir);
+                            return Err(e);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("cannot create {}", dir.display()));
+                }
+            }
+        }
+        anyhow::bail!("could not allocate a private FIFO directory after 100 attempts")
+    }
+
+    /// Remove a FIFO and its private directory (best effort; used on
+    /// every failure path after creation, so a failed `start()` leaks
+    /// nothing).
+    fn remove_fifo_dir(dir: &Path, fifo: &Path) {
+        let _ = std::fs::remove_file(fifo);
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[cfg(test)]
+    fn drain_handle_count(&self) -> usize {
+        self.drain_handles.len()
+    }
+}
+
+/// A poisoned mutex means a thread panicked while holding it; the
+/// log lines are still readable, so recover instead of panicking the
+/// caller (e.g. the GUI thread calling `status()`).
+fn lock_or_recover<'a, T>(m: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How long `stop()` waits for a drain thread before detaching it.
+const DRAIN_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Join a drain thread, waiting at most `DRAIN_JOIN_TIMEOUT`. The
+/// thread normally exits as soon as the child is killed (pipe EOF);
+/// if it is still blocked (e.g. the child passed its stdout/stderr to
+/// a grandchild that keeps them open), give up and detach it rather
+/// than blocking the caller. Dropping the `JoinHandle` detaches.
+fn join_drain_handle(handle: JoinHandle<()>) {
+    let deadline = Instant::now() + DRAIN_JOIN_TIMEOUT;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            log::warn!("receiver drain thread did not exit within {DRAIN_JOIN_TIMEOUT:?}; detaching");
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = handle.join();
+}
+
+/// Verify that `path` is a FIFO owned by our euid with exactly the
+/// given mode, without following symlinks. Any mismatch is an error:
+/// a pre-planted symlink or foreign file must never be trusted as
+/// our TS channel.
+fn verify_fifo(path: &Path, mode: u32) -> Result<()> {
+    let md = std::fs::symlink_metadata(path)
+        .with_context(|| format!("cannot stat {}", path.display()))?;
+    if !md.file_type().is_fifo() {
+        anyhow::bail!("{} is not a FIFO", path.display());
+    }
+    if md.uid() != unsafe { libc::geteuid() } {
+        anyhow::bail!("{} is not owned by the current user", path.display());
+    }
+    if md.mode() & 0o777 != mode {
+        anyhow::bail!(
+            "{} has mode {:o}, expected {:o}",
+            path.display(),
+            md.mode() & 0o777,
+            mode
+        );
+    }
+    Ok(())
+}
+
+/// Create a FIFO at `path` with exactly mode 0600, via `libc::mkfifo`
+/// (no external `mkfifo` command). `mkfifo`'s mode is masked by the
+/// umask, so the mode is forced afterwards with chmod and then
+/// verified (type + owner + mode, no symlink following).
+fn create_fifo(path: &Path) -> Result<()> {
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .context("FIFO path contains NUL")?;
+    let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("mkfifo {} failed", path.display()));
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("cannot chmod {}", path.display()))?;
+    verify_fifo(path, 0o600)
+}
+
+/// Verify that `dir` is a directory owned by our euid with mode 0700
+/// (no symlink following).
+fn verify_private_dir(dir: &Path) -> Result<()> {
+    let md = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("cannot stat {}", dir.display()))?;
+    if !md.is_dir() {
+        anyhow::bail!("{} is not a directory", dir.display());
+    }
+    if md.uid() != unsafe { libc::geteuid() } {
+        anyhow::bail!("{} is not owned by the current user", dir.display());
+    }
+    if md.mode() & 0o777 != 0o700 {
+        anyhow::bail!(
+            "{} has mode {:o}, expected 700",
+            dir.display(),
+            md.mode() & 0o777
+        );
+    }
+    Ok(())
 }
 
 impl Receiver for Rx1segReceiver {
     fn start(&mut self, channel: &Channel) -> Result<()> {
         self.stop();
         let rx1seg = find_rx1seg().context("rx1seg not found")?;
-        self.counter += 1;
-        let fifo = std::env::temp_dir().join(format!(
-            "tvjp-{}-{}.fifo",
-            std::process::id(),
-            self.counter
-        ));
-        if fifo.exists() {
-            let _ = std::fs::remove_file(&fifo);
-        }
-        let mkfifo = Command::new("mkfifo").arg(&fifo).status();
-        match mkfifo {
-            Ok(s) if s.success() => {}
-            _ => anyhow::bail!("mkfifo {} failed", fifo.display()),
+        // Private 0700 directory under /tmp; the FIFO lives inside it
+        // (0600), so no other user can read the TS or plant the path.
+        let dir = self.create_fifo_dir()?;
+        let fifo = dir.join("ts.fifo");
+        if let Err(e) = create_fifo(&fifo) {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(e);
         }
         let freq = self.config.tuned_freq_hz(channel).round() as u64;
         let cp = self.config.guard_interval.to_string();
@@ -209,7 +351,7 @@ impl Receiver for Rx1segReceiver {
             rx1seg.display(),
             fifo.display()
         );
-        let mut child = Command::new(&rx1seg)
+        let mut child = match Command::new(&rx1seg)
             .arg("--cp")
             .arg(&cp)
             .arg("--gain")
@@ -223,17 +365,34 @@ impl Receiver for Rx1segReceiver {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("failed to spawn rx1seg")?;
+        {
+            Ok(child) => child,
+            Err(e) => {
+                // Spawn failed after the FIFO was created: remove it
+                // (and the directory) instead of leaking it.
+                Self::remove_fifo_dir(&dir, &fifo);
+                return Err(e).context("failed to spawn rx1seg");
+            }
+        };
 
         if let Some(out) = child.stdout.take() {
-            Self::drain_stream(out, self.locked.clone(), self.log_lines.clone());
+            self.drain_handles.push(Self::drain_stream(
+                out,
+                self.locked.clone(),
+                self.log_lines.clone(),
+            ));
         }
         if let Some(err) = child.stderr.take() {
-            Self::drain_stream(err, self.locked.clone(), self.log_lines.clone());
+            self.drain_handles.push(Self::drain_stream(
+                err,
+                self.locked.clone(),
+                self.log_lines.clone(),
+            ));
         }
         self.locked.store(false, Ordering::SeqCst);
         self.child = Some(child);
         self.fifo = Some(fifo);
+        self.fifo_dir = Some(dir);
         Ok(())
     }
 
@@ -242,8 +401,17 @@ impl Receiver for Rx1segReceiver {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // The drain threads exit on pipe EOF once the child is dead;
+        // wait briefly for them, then detach any straggler instead of
+        // blocking the caller (GUI) thread.
+        for handle in std::mem::take(&mut self.drain_handles) {
+            join_drain_handle(handle);
+        }
         if let Some(fifo) = self.fifo.take() {
             let _ = std::fs::remove_file(fifo);
+        }
+        if let Some(dir) = self.fifo_dir.take() {
+            let _ = std::fs::remove_dir(dir);
         }
         self.locked.store(false, Ordering::SeqCst);
     }
@@ -257,7 +425,7 @@ impl Receiver for Rx1segReceiver {
     }
 
     fn status(&self) -> String {
-        let log = self.log_lines.lock().unwrap();
+        let log = lock_or_recover(&self.log_lines);
         log.back().cloned().unwrap_or_default()
     }
 }
@@ -296,5 +464,249 @@ impl Receiver for FileReceiver {
 
     fn status(&self) -> String {
         format!("file: {}", self.path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Channel, Config};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn test_config() -> Config {
+        Config {
+            freq_correction_ppm: -75.0,
+            guard_interval: 0.125,
+            hwaccel: None,
+            audio_delay_ms: None,
+            audio_mode: None,
+            volume: None,
+            muted: None,
+            channel: vec![Channel {
+                id: "ch27".to_string(),
+                name: "ch27".to_string(),
+                freq_mhz: 557.142857,
+                genre: None,
+            }],
+            web: vec![],
+        }
+    }
+
+    fn test_receiver() -> Rx1segReceiver {
+        Rx1segReceiver::new(Arc::new(test_config()))
+    }
+
+    fn test_channel() -> Channel {
+        test_config().channel.into_iter().next().unwrap()
+    }
+
+    /// Serializes tests that create `/tmp/tvjp-<pid>-<counter>` names:
+    /// every receiver starts its counter at 0, so two such tests
+    /// running in parallel would race on the same names.
+    static FIFO_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serializes tests that mutate ISDBT_RX1SEG (process-global).
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Restores ISDBT_RX1SEG on drop, even if the test panics.
+    struct EnvGuard {
+        prev: Option<String>,
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var("ISDBT_RX1SEG", v),
+                None => std::env::remove_var("ISDBT_RX1SEG"),
+            }
+        }
+    }
+
+    /// `/tmp/tvjp-<pid>-*` entries (this process's receiver dirs),
+    /// sorted for stable comparison.
+    fn own_fifo_dirs() -> Vec<PathBuf> {
+        let prefix = format!("tvjp-{}-", std::process::id());
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(std::env::temp_dir())
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().starts_with(&prefix))
+                            .unwrap_or(false)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        dirs.sort();
+        dirs
+    }
+
+    #[test]
+    fn fifo_dir_is_private_and_fifo_is_0600() {
+        let _lock = lock_or_recover(&FIFO_TEST_LOCK);
+        let mut rx = test_receiver();
+        let dir = rx.create_fifo_dir().unwrap();
+        let fifo = dir.join("ts.fifo");
+        create_fifo(&fifo).unwrap();
+        let dir_md = std::fs::symlink_metadata(&dir).unwrap();
+        assert_eq!(dir_md.mode() & 0o777, 0o700, "FIFO dir must be 0700");
+        assert_eq!(dir_md.uid(), unsafe { libc::geteuid() });
+        let fifo_md = std::fs::symlink_metadata(&fifo).unwrap();
+        assert!(fifo_md.file_type().is_fifo());
+        assert_eq!(fifo_md.mode() & 0o777, 0o600, "FIFO must be 0600");
+        assert_eq!(fifo_md.uid(), unsafe { libc::geteuid() });
+        // verify_* agree with the raw metadata.
+        verify_private_dir(&dir).unwrap();
+        verify_fifo(&fifo, 0o600).unwrap();
+        let _ = std::fs::remove_file(&fifo);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn verify_fifo_rejects_non_fifo_symlink_and_wrong_mode() {
+        let dir = std::env::temp_dir()
+            .join(format!("tvjp-verify-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Regular file: not a FIFO.
+        let plain = dir.join("plain");
+        std::fs::write(&plain, b"x").unwrap();
+        assert!(verify_fifo(&plain, 0o600).is_err());
+        // Real FIFO, then chmod to 0644: wrong mode.
+        let target = dir.join("target.fifo");
+        create_fifo(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(verify_fifo(&target, 0o600).is_err());
+        // Symlink to a real FIFO: symlink_metadata sees the link,
+        // not a FIFO.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("link.fifo");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(verify_fifo(&link, 0o600).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preplanted_fifo_dir_name_does_not_dos_start() {
+        let _lock = lock_or_recover(&FIFO_TEST_LOCK);
+        let mut rx = test_receiver();
+        // The first counter value create_fifo_dir tries is 1: plant it.
+        let planted = std::env::temp_dir().join(format!("tvjp-{}-1", std::process::id()));
+        let _ = std::fs::remove_dir_all(&planted);
+        std::fs::create_dir(&planted).unwrap();
+        std::fs::write(planted.join("junk"), b"junk").unwrap();
+        let dir = rx.create_fifo_dir().unwrap();
+        assert_ne!(dir, planted, "must skip the pre-planted name");
+        assert!(
+            planted.join("junk").exists(),
+            "pre-planted dir must be left untouched"
+        );
+        let _ = std::fs::remove_dir_all(&planted);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn start_spawn_failure_removes_fifo_and_dir() {
+        let _fifo_lock = lock_or_recover(&FIFO_TEST_LOCK);
+        let _env_lock = lock_or_recover(&ENV_LOCK);
+        // An existing but non-executable file: find_rx1seg accepts it
+        // (existence check), spawn then fails with permission denied.
+        let scratch = std::env::temp_dir()
+            .join(format!("tvjp-spawn-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let fake = scratch.join("rx1seg");
+        std::fs::write(&fake, b"not an executable\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _restore = EnvGuard {
+            prev: std::env::var("ISDBT_RX1SEG").ok(),
+        };
+        std::env::set_var("ISDBT_RX1SEG", &fake);
+        let before = own_fifo_dirs();
+        let mut rx = test_receiver();
+        let err = rx.start(&test_channel()).unwrap_err();
+        assert!(
+            err.to_string().contains("failed to spawn rx1seg"),
+            "{err:#}"
+        );
+        assert!(rx.ts_url().is_none());
+        assert_eq!(
+            own_fifo_dirs(),
+            before,
+            "failed start() must not leak FIFO dirs"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn stop_joins_drain_threads() {
+        let _fifo_lock = lock_or_recover(&FIFO_TEST_LOCK);
+        let _env_lock = lock_or_recover(&ENV_LOCK);
+        // Fake rx1seg: prints LOCKED, then sleeps until killed. It
+        // never opens the FIFO, so no reader/writer rendezvous is
+        // needed for this test.
+        let scratch = std::env::temp_dir()
+            .join(format!("tvjp-fake-rx1seg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let fake = scratch.join("rx1seg");
+        std::fs::write(&fake, "#!/bin/sh\nprintf 'RX1SEG LOCKED\\n'\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _restore = EnvGuard {
+            prev: std::env::var("ISDBT_RX1SEG").ok(),
+        };
+        std::env::set_var("ISDBT_RX1SEG", &fake);
+        let before = own_fifo_dirs();
+        let mut rx = test_receiver();
+        rx.start(&test_channel()).unwrap();
+        // Wait for a drain thread to consume the LOCKED line (proves
+        // the threads are running and reading).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !rx.is_locked() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(rx.is_locked(), "fake rx1seg LOCKED line was not consumed");
+        assert_eq!(rx.drain_handle_count(), 2, "stdout + stderr drains");
+        assert!(rx.ts_url().is_some());
+        let t0 = Instant::now();
+        rx.stop();
+        let dt = t0.elapsed();
+        assert!(
+            dt < Duration::from_secs(5),
+            "stop() took {dt:?}; drain threads must be joined promptly"
+        );
+        assert_eq!(
+            rx.drain_handle_count(),
+            0,
+            "stop() must join (not leak) the drain threads"
+        );
+        assert!(rx.ts_url().is_none());
+        assert_eq!(
+            own_fifo_dirs(),
+            before,
+            "stop() must remove the FIFO dir"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn poisoned_log_mutex_does_not_panic_status() {
+        let rx = test_receiver();
+        // Poison the mutex: panic while holding the lock.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = rx.log_lines.lock().unwrap();
+            panic!("intentional poison");
+        }));
+        // status() must recover and keep working instead of
+        // panicking the caller (e.g. the GUI thread).
+        assert_eq!(rx.status(), "");
+        // The same recovery path the drain thread uses also works
+        // for writers after poisoning.
+        {
+            let mut log = lock_or_recover(&rx.log_lines);
+            log.push_back("after poison".to_string());
+        }
+        assert_eq!(rx.status(), "after poison");
     }
 }
