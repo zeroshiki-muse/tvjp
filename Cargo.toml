@@ -44,6 +44,10 @@ servo = []
 # X11 window-follow cannot work. Default since 0.6.0 (opt out with
 # `cargo build --no-default-features`); cef/servo stay opt-in.
 wayland = ["dep:wayland-server", "dep:wayland-protocols", "dep:xkbcommon"]
+# Profiling instrumentation (Tracy zones + frame marks, see
+# src/instrument.rs). Opt-in; the default build is unaffected.
+# Enable with `cargo build --features instrument`.
+instrument = ["dep:tracy-client"]
 
 [dependencies]
 eframe = "0.38"
@@ -70,6 +74,10 @@ base64 = "0.23"
 # Cloud Storage object metadata when opt-in verification is on
 # (see chrome.rs). Pure Rust, no dependencies.
 md5 = "0.8"
+# Tracy profiler client (instrumentation only, see src/instrument.rs).
+# Optional; only compiled with `--features instrument`. Default
+# features are off (no callstack sampling); only `enable` is on.
+tracy-client = { version = "0.19", optional = true, default-features = false, features = ["enable"] }
 log = "0.4"
 env_logger = "0.11"
 # Selenium / WebDriver (real Google Chrome for DRM services).

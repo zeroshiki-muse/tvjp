@@ -28,6 +28,7 @@ pub mod audio;
 pub mod chrome;
 pub mod config;
 pub mod diagnostics;
+pub mod instrument;
 pub mod mpris;
 pub mod refresh;
 pub mod player;

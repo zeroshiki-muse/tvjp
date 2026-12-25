@@ -288,6 +288,10 @@ impl ViewerApp {
         servo_available: bool,
         startup_web: Option<String>,
     ) -> Self {
+        // Profiling instrumentation (Tracy); a no-op unless the
+        // `instrument` feature is on. Must run before the event
+        // loop so zones created in logic()/ui() have a client.
+        crate::instrument::start();
         // Bounded video channel: when the scheduler is full the GUI stops
         // draining and the decoder is throttled (backpressure). Audio has
         // its own unbounded channel so it never blocks the decoder.
@@ -2476,6 +2480,7 @@ impl ViewerApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
+        crate::zone!("drain_events");
         // Audio first, always: the audio clock must keep running even
         // while the video scheduler is holding frames.
         while let Ok(mut chunk) = self.audio_ev_rx.try_recv() {
@@ -2766,6 +2771,8 @@ impl Drop for ViewerApp {
 
 impl eframe::App for ViewerApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        crate::instrument::frame_mark();
+        crate::zone!("logic");
         // A termination signal (SIGTERM/SIGINT/SIGHUP) asked for a
         // graceful exit: close the viewport so Drop runs and the
         // Chrome tvjp opened is terminated instead of
@@ -2829,6 +2836,7 @@ impl eframe::App for ViewerApp {
         // The embedded Wayland server publishes Chrome's frames the
         // same way, into the same `web` texture slot.
         if self.current_web.is_some() && !self.is_external_window_channel() {
+            crate::zone!("tex_upload");
             #[cfg(feature = "wayland")]
             if let Some(server) = self.chrome.as_ref().and_then(|c| c.embedded_server()) {
                 if let Some((w, h, rgba, serial)) = server.latest_frame(self.web_frame_serial) {
@@ -2890,6 +2898,7 @@ impl eframe::App for ViewerApp {
         // thread, so the GUI polls them here). Also overlay the
         // Chrome window onto the video tile.
         if self.is_chrome_channel() {
+            crate::zone!("chrome");
             // Dead-backend detection (see poll_chrome_death): may
             // discard the backend and raise `chrome_dead`, turning
             // the play/stop toggle into a manual restart button.
@@ -3036,6 +3045,7 @@ impl eframe::App for ViewerApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::zone!("ui");
         let locked = self
             .receiver
             .as_ref()
