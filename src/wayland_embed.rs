@@ -25,9 +25,13 @@
 //! window handling and the pixels move from X11 to Wayland.
 //!
 //! Protocols offered (the minimum Chrome needs): wl_compositor,
-//! wl_shm, wl_output, wl_seat (pointer + keyboard), xdg_shell,
-//! wl_subcompositor, wl_data_device_manager (clipboard: Chrome can
-//! set a selection and receive a host-clipboard offer),
+//! wl_shm, zwp_linux_dmabuf_v1 (dmabuf: Chrome's GPU buffers are
+//! imported through a surfaceless EGL context and read back to
+//! RGBA — see `DmabufReader`; wl_shm stays as the fallback for
+//! clients without dmabuf), wl_output, wl_seat (pointer +
+//! keyboard), xdg_shell, wl_subcompositor, wl_data_device_manager
+//! (clipboard: Chrome can set a selection and receive a
+//! host-clipboard offer),
 //! wp_cursor_shape_manager_v1 (cursor-shape-v1: Chrome's requested
 //! cursor shape is reported to the GUI, which sets the host window
 //! cursor), zwp_text_input_manager_v3 (text-input-v3: host IME
@@ -38,10 +42,7 @@
 //! client-side decorations even outside fullscreen — without it,
 //! leaving fullscreen makes Chrome draw its own titlebar and the
 //! viewport origin shifts by (16, 34) inside the surface).
-//! Chrome falls
-//! back to wl_shm software buffers because zwp_linux_dmabuf_v1 is
-//! not offered; video decode is software either way on this
-//! machine. A 24x24 cursor surface and other non-toplevel surfaces
+//! A 24x24 cursor surface and other non-toplevel surfaces
 //! never become frames: only the toplevel surface (and its
 //! subsurfaces, blitted onto it) is published.
 //!
@@ -83,6 +84,12 @@ use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::
 use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::cursor_shape::v1::server::{
     wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
+};
+use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1;
+use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1;
+use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
+use wayland_protocols::wp::linux_dmabuf::zv1::server::{
+    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
 use wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ZwpTextInputV3;
@@ -139,6 +146,23 @@ pub struct Frame {
 struct Shared {
     latest: Option<Frame>,
     serial: u64,
+    /// Frames successfully read from dmabuf buffers vs wl_shm
+    /// buffers, and dmabuf imports that failed (read back as
+    /// `None`, so the frame is dropped and the previous frame
+    /// stays). The probe prints these (FRAMELAG buffers) to prove
+    /// whether Chrome actually used dmabuf.
+    dmabuf_frames: u64,
+    shm_frames: u64,
+    dmabuf_import_failures: u64,
+    /// Buffers refused at create / create_immed (validation:
+    /// unsupported format / modifier / dims). Distinct from
+    /// import failures: a high count here means Chrome asked for
+    /// something outside the advertised set, not that EGL broke.
+    dmabuf_rejected: u64,
+    /// Last dmabuf failure reason (EGL setup / import error, or
+    /// validation rejection). The probe prints it so a zero
+    /// dmabuf_frames run is diagnosable without a logger.
+    dmabuf_last_error: String,
     target_size: (u32, u32),
     /// Size last sent to Chrome in an xdg configure.
     configured: (u32, u32),
@@ -264,6 +288,21 @@ impl EmbeddedServer {
     /// Serial of the latest published frame (0 = no frame yet).
     pub fn frame_serial(&self) -> u64 {
         self.shared.lock().unwrap().serial
+    }
+
+    /// (dmabuf frames, shm frames, dmabuf import failures,
+    /// dmabuf create rejections, last dmabuf error). A dmabuf
+    /// count > 0 proves Chrome actually used the dmabuf path
+    /// instead of falling back to wl_shm.
+    pub fn buffer_stats(&self) -> (u64, u64, u64, u64, String) {
+        let s = self.shared.lock().unwrap();
+        (
+            s.dmabuf_frames,
+            s.shm_frames,
+            s.dmabuf_import_failures,
+            s.dmabuf_rejected,
+            s.dmabuf_last_error.clone(),
+        )
     }
 
     /// Latest frame newer than `last_serial`, if any.
@@ -438,13 +477,49 @@ struct SurfaceState {
     entered_output: bool,
 }
 
+/// One plane of a dmabuf buffer (zwp_linux_buffer_params_v1::add).
+struct DmabufPlane {
+    fd: OwnedFd,
+    plane_idx: u32,
+    offset: u32,
+    stride: u32,
+    /// Layout modifier, (modifier_hi << 32) | modifier_lo.
+    modifier: u64,
+}
+
+/// How a wl_buffer's pixels are stored.
+enum BufferKind {
+    /// wl_shm: pixels live in a shared-memory pool mapping.
+    Shm {
+        pool: ObjectId,
+        offset: i32,
+        stride: i32,
+        format: WEnum<wl_shm::Format>,
+    },
+    /// linux-dmabuf: pixels live in GPU memory; read back through
+    /// `DmabufReader` (surfaceless EGL). `y_invert` is the
+    /// create/create_immed flags bit 1: the buffer's first row in
+    /// memory is the image's bottom row, so the EGL readback
+    /// (which otherwise returns memory order) must flip the rows.
+    Dmabuf {
+        planes: Vec<DmabufPlane>,
+        /// DRM fourcc code (DRM_FORMAT_ARGB8888 / XRGB8888).
+        format: u32,
+        y_invert: bool,
+    },
+}
+
 struct BufferInfo {
-    pool: ObjectId,
-    offset: i32,
+    kind: BufferKind,
     width: i32,
     height: i32,
-    stride: i32,
-    format: WEnum<wl_shm::Format>,
+}
+
+/// A zwp_linux_buffer_params_v1 object collecting planes until
+/// create / create_immed. Removed once used or destroyed.
+struct DmabufParams {
+    planes: Vec<DmabufPlane>,
+    used: bool,
 }
 
 struct PoolInfo {
@@ -558,6 +633,18 @@ struct CompositorState {
     cursor_devices: HashMap<ClientId, WpCursorShapeDeviceV1>,
     /// zwp_text_input_v3 objects Chrome created.
     text_inputs: HashMap<ObjectId, TextInputEntry>,
+    /// In-progress zwp_linux_buffer_params_v1 objects (planes
+    /// collected until create / create_immed).
+    dmabuf_params: HashMap<ObjectId, DmabufParams>,
+    /// Lazily created EGL dmabuf reader (None = not tried yet).
+    dmabuf_reader: Option<DmabufReader>,
+    /// EGL setup failed (missing libs, no display, ...): do not
+    /// retry on every dmabuf frame; dmabuf buffers are refused
+    /// and Chrome falls back to wl_shm.
+    dmabuf_unavailable: bool,
+    /// dev_t for dmabuf feedback (main_device / tranche target),
+    /// resolved once from the DRM render node.
+    dmabuf_device: Option<Vec<u8>>,
 }
 
 fn mmap_shm(fd: &OwnedFd, size: i32) -> Option<(usize, usize)> {
@@ -583,10 +670,11 @@ fn munmap_shm(ptr: usize, len: usize) {
     }
 }
 
-fn memfd_with(data: &str) -> Option<OwnedFd> {
+/// Anonymous memfd holding `data`, rewound to offset 0.
+fn memfd_bytes(name: &str, data: &[u8]) -> Option<OwnedFd> {
     use std::ffi::CString;
     use std::os::unix::io::{AsRawFd, FromRawFd};
-    let name = CString::new("tvjp-keymap").ok()?;
+    let name = CString::new(name).ok()?;
     let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
     if raw < 0 {
         return None;
@@ -602,6 +690,510 @@ fn memfd_with(data: &str) -> Option<OwnedFd> {
     Some(fd)
 }
 
+fn memfd_with(data: &str) -> Option<OwnedFd> {
+    memfd_bytes("tvjp-keymap", data.as_bytes())
+}
+
+// ---- linux-dmabuf ----
+//
+// DRM fourcc codes and modifiers (drm_fourcc.h). Only the two
+// 32-bit RGB formats are advertised: Chrome's toplevel surface is
+// RGB, and multi-plane YUV (NV12 etc.) would need a shader
+// conversion the readback path does not have.
+const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
+const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+/// Intel X-tiling (i915), the modifier Chrome/Mesa use for
+/// GPU-allocated buffers on this machine.
+const DRM_FORMAT_MOD_X_TILED: u64 = 0x0100_0000_0000_0001;
+
+/// Formats + modifiers the server can import, in the order they
+/// appear in the dmabuf feedback format table.
+const DMABUF_FORMATS: [(u32, u64); 6] = [
+    (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+    (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_X_TILED),
+    (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID),
+    (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+    (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_X_TILED),
+    (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_INVALID),
+];
+
+/// dev_t of the DRM render node the EGL import runs on
+/// (/dev/dri/renderD128, falling back to card nodes). Sent to
+/// Chrome in dmabuf feedback (main_device / tranche target) so it
+/// allocates buffers on the device this server can import from.
+fn drm_render_device() -> Option<Vec<u8>> {
+    use std::os::unix::io::AsRawFd;
+    for node in ["/dev/dri/renderD128", "/dev/dri/card1", "/dev/dri/card0"] {
+        let Ok(f) = std::fs::File::open(node) else { continue };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } != 0 {
+            continue;
+        }
+        // dev_t is 64-bit on Linux; the feedback array is the raw
+        // value in native endianness.
+        return Some((st.st_rdev as u64).to_ne_bytes().to_vec());
+    }
+    None
+}
+
+/// Format table for dmabuf feedback: one 16-byte entry per
+/// (format, modifier) pair — format u32, 4 bytes padding,
+/// modifier u64, all native-endian (linux-dmabuf-v1.xml).
+fn dmabuf_format_table() -> Vec<u8> {
+    let mut t = Vec::with_capacity(DMABUF_FORMATS.len() * 16);
+    for (format, modifier) in DMABUF_FORMATS {
+        t.extend_from_slice(&format.to_ne_bytes());
+        t.extend_from_slice(&0u32.to_ne_bytes());
+        t.extend_from_slice(&modifier.to_ne_bytes());
+    }
+    t
+}
+
+// EGL / GLES constants (EGL/egl.h, EGL/eglext.h, GLES2/gl2.h).
+// Hard-coded so no -dev headers are needed at build time.
+const EGL_DEFAULT_DISPLAY: *mut std::ffi::c_void = std::ptr::null_mut();
+const EGL_NO_CONTEXT: *mut std::ffi::c_void = std::ptr::null_mut();
+const EGL_NO_SURFACE: *mut std::ffi::c_void = std::ptr::null_mut();
+const EGL_NO_IMAGE: *mut std::ffi::c_void = std::ptr::null_mut();
+const EGL_PLATFORM_SURFACELESS_MESA: u32 = 0x31DD;
+const EGL_NONE: i32 = 0x3038;
+const EGL_WIDTH: i32 = 0x3057;
+const EGL_HEIGHT: i32 = 0x3056;
+const EGL_RENDERABLE_TYPE: i32 = 0x3040;
+const EGL_OPENGL_ES2_BIT: i32 = 0x0004;
+const EGL_SURFACE_TYPE: i32 = 0x3033;
+const EGL_PBUFFER_BIT: i32 = 0x0001;
+const EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098;
+const EGL_LINUX_DMA_BUF_EXT: u32 = 0x3270;
+const EGL_LINUX_DRM_FOURCC_EXT: i32 = 0x3271;
+const EGL_DMA_BUF_PLANE0_FD_EXT: i32 = 0x3272;
+const EGL_DMA_BUF_PLANE0_OFFSET_EXT: i32 = 0x3273;
+const EGL_DMA_BUF_PLANE0_PITCH_EXT: i32 = 0x3274;
+const EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT: i32 = 0x3443;
+const EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT: i32 = 0x3444;
+const GL_TEXTURE_2D: u32 = 0x0DE1;
+const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+const GL_LINEAR: u32 = 0x2601;
+const GL_FRAMEBUFFER: u32 = 0x8D40;
+const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+const GL_RGBA: u32 = 0x1908;
+const GL_UNSIGNED_BYTE: u32 = 0x1401;
+
+type EglDisplay = *mut std::ffi::c_void;
+type EglContext = *mut std::ffi::c_void;
+type EglImage = *mut std::ffi::c_void;
+
+/// Imports dmabuf buffers into a surfaceless EGL/GLES context
+/// and reads them back to CPU RGBA.
+///
+/// Why EGL readback, not wgpu or GBM mmap: the GUI (eframe 0.38,
+/// default `wgpu` renderer) owns its wgpu device inside eframe,
+/// and this server has no handle to it — plumbing a wgpu texture
+/// import through would mean restructuring how the GUI uploads
+/// frames. GBM mmap (`gbm_bo_map`) only works for CPU-mappable
+/// (linear) buffers and returns tiled bytes verbatim for X-tiled
+/// buffers, which Chrome/Mesa allocate. A private surfaceless
+/// EGL context imports any modifier Mesa understands, lets the
+/// GPU detile, and `glReadPixels` yields plain RGBA that feeds
+/// the existing `Frame` pipeline unchanged; wl_shm stays as the
+/// fallback when the EGL libraries are absent or import fails.
+///
+/// libEGL / libGLESv2 are opened with libloading (no link-time
+/// dependency, like `player_lib.rs`): if they are missing,
+/// `DmabufReader::new()` returns `Err` and dmabuf buffers are
+/// refused (Chrome falls back to wl_shm), instead of the binary
+/// failing to start. The context lives on the server thread only.
+struct DmabufReader {
+    _egl: libloading::Library,
+    _gles: libloading::Library,
+    display: EglDisplay,
+    context: EglContext,
+    egl_create_image: unsafe extern "C" fn(
+        EglDisplay,
+        EglContext,
+        u32,
+        *mut std::ffi::c_void,
+        *const i32,
+    ) -> EglImage,
+    egl_destroy_image: unsafe extern "C" fn(EglDisplay, EglImage) -> i32,
+    gl_egl_image_target_texture_2d: unsafe extern "C" fn(u32, EglImage),
+    gl_bind_texture: unsafe extern "C" fn(u32, u32),
+    gl_tex_parameteri: unsafe extern "C" fn(u32, u32, i32),
+    gl_bind_framebuffer: unsafe extern "C" fn(u32, u32),
+    gl_framebuffer_texture_2d: unsafe extern "C" fn(u32, u32, u32, u32, i32),
+    gl_check_framebuffer_status: unsafe extern "C" fn(u32) -> u32,
+    gl_read_pixels: unsafe extern "C" fn(
+        i32,
+        i32,
+        i32,
+        i32,
+        u32,
+        u32,
+        *mut std::ffi::c_void,
+    ),
+    gl_delete_textures: unsafe extern "C" fn(i32, *const u32),
+    gl_delete_framebuffers: unsafe extern "C" fn(i32, *const u32),
+    gl_get_error: unsafe extern "C" fn() -> u32,
+    egl_get_error: unsafe extern "C" fn() -> i32,
+    texture: u32,
+    fbo: u32,
+    /// Set once the first import fails with a reason: further
+    /// failures are counted but not re-logged at warn level.
+    warned: bool,
+    /// Reason for the most recent setup / import failure, for
+    /// the probe's FRAMELAG buffers line (tests run without a
+    /// logger, so log::warn alone is invisible there).
+    last_error: String,
+}
+
+impl DmabufReader {
+    fn new() -> Result<Self, String> {
+        // `Library::get` needs the exact symbol types; the
+        // KHR / OES entry points come from eglGetProcAddress.
+        unsafe fn sym<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Result<T, String> {
+            lib.get::<T>(name)
+                .ok()
+                .map(|s| *s)
+                .ok_or_else(|| format!("dlsym {} failed", String::from_utf8_lossy(name)))
+        }
+        unsafe fn proc<T>(
+            get_proc: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void,
+            name: &[u8],
+        ) -> Result<T, String> {
+            // Tolerate a trailing NUL (CString::new rejects
+            // interior NULs, and a trailing one counts).
+            let name = name.strip_suffix(&[0]).unwrap_or(name);
+            let cname = std::ffi::CString::new(name)
+                .map_err(|_| format!("bad proc name {name:?}"))?;
+            let p = get_proc(cname.as_ptr());
+            if p.is_null() {
+                return Err(format!(
+                    "eglGetProcAddress {} returned NULL",
+                    String::from_utf8_lossy(name)
+                ));
+            }
+            Ok(std::mem::transmute_copy::<*mut std::ffi::c_void, T>(&p))
+        }
+        let egl_lib = unsafe { libloading::Library::new("libEGL.so.1") }
+            .map_err(|e| format!("dlopen libEGL.so.1: {e}"))?;
+        let gles_lib = unsafe { libloading::Library::new("libGLESv2.so.2") }
+            .map_err(|e| format!("dlopen libGLESv2.so.2: {e}"))?;
+        unsafe {
+            let get_display: unsafe extern "C" fn(*mut std::ffi::c_void) -> EglDisplay =
+                sym(&egl_lib, b"eglGetDisplay\0")?;
+            let get_platform_display: Option<
+                unsafe extern "C" fn(u32, *mut std::ffi::c_void, *const i32) -> EglDisplay,
+            > = sym(&egl_lib, b"eglGetPlatformDisplay\0").ok();
+            let initialize: unsafe extern "C" fn(EglDisplay, *mut i32, *mut i32) -> i32 =
+                sym(&egl_lib, b"eglInitialize\0")?;
+            let choose_config: unsafe extern "C" fn(
+                EglDisplay,
+                *const i32,
+                *mut *mut std::ffi::c_void,
+                i32,
+                *mut i32,
+            ) -> i32 = sym(&egl_lib, b"eglChooseConfig\0")?;
+            let create_context: unsafe extern "C" fn(
+                EglDisplay,
+                *mut std::ffi::c_void,
+                EglContext,
+                *const i32,
+            ) -> EglContext = sym(&egl_lib, b"eglCreateContext\0")?;
+            let make_current: unsafe extern "C" fn(
+                EglDisplay,
+                *mut std::ffi::c_void,
+                *mut std::ffi::c_void,
+                EglContext,
+            ) -> i32 = sym(&egl_lib, b"eglMakeCurrent\0")?;
+            let get_error: unsafe extern "C" fn() -> i32 =
+                sym(&egl_lib, b"eglGetError\0")?;
+            let get_proc_address: unsafe extern "C" fn(
+                *const std::ffi::c_char,
+            ) -> *mut std::ffi::c_void = sym(&egl_lib, b"eglGetProcAddress\0")?;
+            let display = match get_platform_display {
+                Some(f) => {
+                    let d = f(
+                        EGL_PLATFORM_SURFACELESS_MESA,
+                        EGL_DEFAULT_DISPLAY,
+                        std::ptr::null(),
+                    );
+                    if d.is_null() {
+                        get_display(EGL_DEFAULT_DISPLAY)
+                    } else {
+                        d
+                    }
+                }
+                // Pre-1.5 EGL has no eglGetPlatformDisplay.
+                None => get_display(EGL_DEFAULT_DISPLAY),
+            };
+            if display.is_null() {
+                return Err("no EGL display".to_string());
+            }
+            if initialize(display, std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
+                return Err(format!("eglInitialize failed: {:#x}", get_error()));
+            }
+            let config_attrs = [
+                EGL_SURFACE_TYPE,
+                EGL_PBUFFER_BIT,
+                EGL_RENDERABLE_TYPE,
+                EGL_OPENGL_ES2_BIT,
+                EGL_NONE,
+            ];
+            let mut config: *mut std::ffi::c_void = std::ptr::null_mut();
+            let mut n_config = 0;
+            if choose_config(display, config_attrs.as_ptr(), &mut config, 1, &mut n_config) == 0
+                || n_config == 0
+            {
+                return Err(format!("eglChooseConfig failed: {:#x}", get_error()));
+            }
+            let ctx_attrs = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
+            let context = create_context(display, config, EGL_NO_CONTEXT, ctx_attrs.as_ptr());
+            if context.is_null() {
+                return Err(format!("eglCreateContext failed: {:#x}", get_error()));
+            }
+            if make_current(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context) == 0 {
+                return Err(format!("eglMakeCurrent failed: {:#x}", get_error()));
+            }
+            let egl_create_image = proc::<
+                unsafe extern "C" fn(
+                    EglDisplay,
+                    EglContext,
+                    u32,
+                    *mut std::ffi::c_void,
+                    *const i32,
+                ) -> EglImage,
+            >(get_proc_address, b"eglCreateImageKHR")?;
+            let egl_destroy_image =
+                proc::<unsafe extern "C" fn(EglDisplay, EglImage) -> i32>(
+                    get_proc_address,
+                    b"eglDestroyImageKHR",
+                )?;
+            let gl_egl_image_target_texture_2d =
+                proc::<unsafe extern "C" fn(u32, EglImage)>(
+                    get_proc_address,
+                    b"glEGLImageTargetTexture2DOES",
+                )?;
+            let gl_gen_textures: unsafe extern "C" fn(i32, *mut u32) =
+                sym(&gles_lib, b"glGenTextures\0")?;
+            let gl_bind_texture: unsafe extern "C" fn(u32, u32) =
+                sym(&gles_lib, b"glBindTexture\0")?;
+            let gl_tex_parameteri: unsafe extern "C" fn(u32, u32, i32) =
+                sym(&gles_lib, b"glTexParameteri\0")?;
+            let gl_gen_framebuffers: unsafe extern "C" fn(i32, *mut u32) =
+                sym(&gles_lib, b"glGenFramebuffers\0")?;
+            let gl_bind_framebuffer: unsafe extern "C" fn(u32, u32) =
+                sym(&gles_lib, b"glBindFramebuffer\0")?;
+            let gl_framebuffer_texture_2d: unsafe extern "C" fn(u32, u32, u32, u32, i32) =
+                sym(&gles_lib, b"glFramebufferTexture2D\0")?;
+            let gl_check_framebuffer_status: unsafe extern "C" fn(u32) -> u32 =
+                sym(&gles_lib, b"glCheckFramebufferStatus\0")?;
+            let gl_read_pixels: unsafe extern "C" fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                u32,
+                u32,
+                *mut std::ffi::c_void,
+            ) = sym(&gles_lib, b"glReadPixels\0")?;
+            let gl_delete_textures: unsafe extern "C" fn(i32, *const u32) =
+                sym(&gles_lib, b"glDeleteTextures\0")?;
+            let gl_delete_framebuffers: unsafe extern "C" fn(i32, *const u32) =
+                sym(&gles_lib, b"glDeleteFramebuffers\0")?;
+            let gl_get_error: unsafe extern "C" fn() -> u32 =
+                sym(&gles_lib, b"glGetError\0")?;
+            let mut texture = 0u32;
+            gl_gen_textures(1, &mut texture);
+            let mut fbo = 0u32;
+            gl_gen_framebuffers(1, &mut fbo);
+            log::info!("[wl] dmabuf: surfaceless EGL context ready");
+            Ok(Self {
+                _egl: egl_lib,
+                _gles: gles_lib,
+                display,
+                context,
+                egl_create_image,
+                egl_destroy_image,
+                gl_egl_image_target_texture_2d,
+                gl_bind_texture,
+                gl_tex_parameteri,
+                gl_bind_framebuffer,
+                gl_framebuffer_texture_2d,
+                gl_check_framebuffer_status,
+                gl_read_pixels,
+                gl_delete_textures,
+                gl_delete_framebuffers,
+                gl_get_error,
+                egl_get_error: get_error,
+                texture,
+                fbo,
+                warned: false,
+                last_error: String::new(),
+            })
+        }
+    }
+
+    /// Read a single-plane ARGB8888/XRGB8888 dmabuf as top-down
+    /// RGBA. Returns `None` on any import/readback failure (the
+    /// caller drops the frame and counts it).
+    fn read(
+        &mut self,
+        planes: &[DmabufPlane],
+        width: i32,
+        height: i32,
+        format: u32,
+        y_invert: bool,
+    ) -> Option<Vec<u8>> {
+        use std::os::unix::io::AsRawFd;
+        if planes.len() != 1 || width <= 0 || height <= 0 {
+            self.last_error = format!(
+                "dmabuf read: {} planes {width}x{height} (want 1 plane, positive dims)",
+                planes.len()
+            );
+            return None;
+        }
+        if !matches!(format, DRM_FORMAT_ARGB8888 | DRM_FORMAT_XRGB8888) {
+            self.last_error = format!("dmabuf read: unsupported format {format:#x}");
+            return None;
+        }
+        let p = &planes[0];
+        let mut attrs: Vec<i32> = vec![
+            EGL_WIDTH,
+            width,
+            EGL_HEIGHT,
+            height,
+            EGL_LINUX_DRM_FOURCC_EXT,
+            format as i32,
+            EGL_DMA_BUF_PLANE0_FD_EXT,
+            p.fd.as_raw_fd(),
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+            p.offset as i32,
+            EGL_DMA_BUF_PLANE0_PITCH_EXT,
+            p.stride as i32,
+        ];
+        if p.modifier != DRM_FORMAT_MOD_INVALID {
+            attrs.push(EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT);
+            attrs.push(p.modifier as u32 as i32);
+            attrs.push(EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT);
+            attrs.push((p.modifier >> 32) as u32 as i32);
+        }
+        attrs.push(EGL_NONE);
+        unsafe {
+            let image = (self.egl_create_image)(
+                self.display,
+                EGL_NO_CONTEXT,
+                EGL_LINUX_DMA_BUF_EXT,
+                std::ptr::null_mut(),
+                attrs.as_ptr(),
+            );
+            if image == EGL_NO_IMAGE {
+                let egl_err = (self.egl_get_error)();
+                self.last_error = format!(
+                    "eglCreateImage failed for {width}x{height} format={format:#x} modifier={:#x} egl_err={egl_err:#x}",
+                    p.modifier
+                );
+                if !self.warned {
+                    self.warned = true;
+                    log::warn!("[wl] dmabuf: {}", self.last_error);
+                }
+                return None;
+            }
+            let ok = self.read_image(image, width, height, y_invert);
+            (self.egl_destroy_image)(self.display, image);
+            ok
+        }
+    }
+
+    /// Attach `image` to the FBO and read it back. The two GL
+    /// flips cancel out: the texture's row 0 is the buffer's
+    /// first row in memory, the FBO maps texel rows to
+    /// framebuffer rows unchanged, and glReadPixels returns the
+    /// framebuffer's bottom row first — so the readback comes out
+    /// in memory order, which for a normal (non-inverted) buffer
+    /// is top-down already. Only a y-inverted buffer (its first
+    /// row in memory is the image's bottom row) needs flipping.
+    unsafe fn read_image(
+        &mut self,
+        image: EglImage,
+        width: i32,
+        height: i32,
+        y_invert: bool,
+    ) -> Option<Vec<u8>> {
+        (self.gl_bind_texture)(GL_TEXTURE_2D, self.texture);
+        (self.gl_egl_image_target_texture_2d)(GL_TEXTURE_2D, image);
+        // A texture with the default min filter
+        // (NEAREST_MIPMAP_LINEAR) and no mipmaps is incomplete,
+        // which makes the FBO incomplete: use plain LINEAR.
+        (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR as i32);
+        (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32);
+        (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
+        (self.gl_framebuffer_texture_2d)(
+            GL_FRAMEBUFFER,
+            GL_COLOR_ATTACHMENT0,
+            GL_TEXTURE_2D,
+            self.texture,
+            0,
+        );
+        if (self.gl_check_framebuffer_status)(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+            let status = (self.gl_check_framebuffer_status)(GL_FRAMEBUFFER);
+            let err = (self.gl_get_error)();
+            self.last_error =
+                format!("dmabuf read: incomplete FBO status={status:#x} gl_err={err:#x}");
+            log::debug!("[wl] dmabuf: {}", self.last_error);
+            (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            return None;
+        }
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        (self.gl_read_pixels)(
+            0,
+            0,
+            width,
+            height,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            rgba.as_mut_ptr() as *mut std::ffi::c_void,
+        );
+        let err = (self.gl_get_error)();
+        (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, 0);
+        if err != 0 {
+            self.last_error = format!("dmabuf read: glReadPixels gl_err={err:#x}");
+            log::debug!("[wl] dmabuf: {}", self.last_error);
+            return None;
+        }
+        if y_invert {
+            // Flip bottom-up memory rows to top-down Wayland rows.
+            let stride = width as usize * 4;
+            let h = height as usize;
+            for y in 0..h / 2 {
+                let (a, b) = (y * stride, (h - 1 - y) * stride);
+                for i in 0..stride {
+                    rgba.swap(a + i, b + i);
+                }
+            }
+        }
+        Some(rgba)
+    }
+}
+
+impl Drop for DmabufReader {
+    fn drop(&mut self) {
+        unsafe {
+            let tex = self.texture;
+            (self.gl_delete_textures)(1, &tex);
+            let fbo = self.fbo;
+            (self.gl_delete_framebuffers)(1, &fbo);
+            // The context/display are intentionally not destroyed:
+            // the server thread is exiting and EGL teardown here
+            // has no consumer; the OS reclaims the GPU objects.
+            let _ = self.context;
+        }
+    }
+}
+
 fn run_server(
     shared: Arc<Mutex<Shared>>,
     input_rx: std::sync::mpsc::Receiver<InputEvent>,
@@ -613,6 +1205,11 @@ fn run_server(
     let mut dh = display.handle();
     dh.create_global::<CompositorState, WlCompositor, ()>(6, ());
     dh.create_global::<CompositorState, WlShm, ()>(1, ());
+    // linux-dmabuf version 4: Chrome binds v4 and uses
+    // get_default_feedback / get_surface_feedback (format and
+    // modifier events are deprecated at v4 and are only sent to
+    // clients that bind < 4).
+    dh.create_global::<CompositorState, ZwpLinuxDmabufV1, ()>(4, ());
     dh.create_global::<CompositorState, WlSeat, ()>(7, ());
     dh.create_global::<CompositorState, WlOutput, ()>(4, ());
     dh.create_global::<CompositorState, XdgWmBase, ()>(3, ());
@@ -659,6 +1256,10 @@ fn run_server(
         offers: HashMap::new(),
         cursor_devices: HashMap::new(),
         text_inputs: HashMap::new(),
+        dmabuf_params: HashMap::new(),
+        dmabuf_reader: None,
+        dmabuf_unavailable: false,
+        dmabuf_device: None,
     };
     loop {
         while let Some(stream) = socket.accept()? {
@@ -754,48 +1355,126 @@ impl CompositorState {
         );
     }
 
-    fn read_buffer(&self, buffer: &WlBuffer) -> Option<Frame> {
-        let Some(info) = self.buffers.get(&buffer.id()) else {
-            log::debug!("[wl] read_buffer: unknown buffer {:?}", buffer.id());
-            return None;
+    fn read_buffer(&mut self, buffer: &WlBuffer) -> Option<Frame> {
+        let id = buffer.id();
+        let (w, h) = match self.buffers.get(&id) {
+            Some(info) => (info.width, info.height),
+            None => {
+                log::debug!("[wl] read_buffer: unknown buffer {:?}", id);
+                return None;
+            }
         };
-        let Some(pool) = self.pools.get(&info.pool) else {
-            log::debug!("[wl] read_buffer: unknown pool {:?}", info.pool);
-            return None;
-        };
-        let (w, h, stride) = (info.width, info.height, info.stride);
-        if w <= 0 || h <= 0 || stride < w * 4 || pool.ptr == 0 {
-            log::debug!(
-                "[wl] read_buffer: bad dims {w}x{h} stride={stride} ptr={:#x} pool_len={}",
-                pool.ptr, pool.len
-            );
+        if w <= 0 || h <= 0 {
+            log::debug!("[wl] read_buffer: bad dims {w}x{h}");
             return None;
         }
-        let offset = info.offset as usize;
-        let need = offset + (h as usize - 1) * stride as usize + w as usize * 4;
-        if need > pool.len {
-            log::debug!("[wl] read_buffer: need={need} > pool_len={}", pool.len);
-            return None;
-        }
-        let is_argb = matches!(info.format, WEnum::Value(wl_shm::Format::Argb8888));
-        let mut rgba = vec![0u8; (w * h * 4) as usize];
-        unsafe {
-            let base = pool.ptr as *const u8;
-            for y in 0..h as usize {
-                let src = std::slice::from_raw_parts(
-                    base.add(offset + y * stride as usize),
-                    (w * 4) as usize,
+        // The kind is re-read per arm (disjoint field borrows):
+        // the dmabuf arm borrows `self.buffers` for the planes
+        // while also borrowing `self.dmabuf_reader` mutably.
+        let is_dmabuf = matches!(
+            self.buffers.get(&id),
+            Some(info) if matches!(info.kind, BufferKind::Dmabuf { .. })
+        );
+        if !is_dmabuf {
+            let info = self.buffers.get(&id)?;
+            let BufferKind::Shm { pool, offset, stride, format } = &info.kind else {
+                return None;
+            };
+            let (pool_id, offset, stride, format) =
+                (pool.clone(), *offset, *stride, *format);
+            let Some(pool) = self.pools.get(&pool_id) else {
+                log::debug!("[wl] read_buffer: unknown pool {:?}", pool_id);
+                return None;
+            };
+            if stride < w * 4 || pool.ptr == 0 {
+                log::debug!(
+                    "[wl] read_buffer: bad shm stride={stride} ptr={:#x} pool_len={}",
+                    pool.ptr, pool.len
                 );
-                let dst = &mut rgba[y * w as usize * 4..(y + 1) * w as usize * 4];
-                for x in 0..w as usize {
-                    dst[x * 4] = src[x * 4 + 2];
-                    dst[x * 4 + 1] = src[x * 4 + 1];
-                    dst[x * 4 + 2] = src[x * 4];
-                    dst[x * 4 + 3] = if is_argb { src[x * 4 + 3] } else { 255 };
+                return None;
+            }
+            let offset = offset as usize;
+            let need = offset + (h as usize - 1) * stride as usize + w as usize * 4;
+            if need > pool.len {
+                log::debug!("[wl] read_buffer: need={need} > pool_len={}", pool.len);
+                return None;
+            }
+            let is_argb = matches!(format, WEnum::Value(wl_shm::Format::Argb8888));
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            unsafe {
+                let base = pool.ptr as *const u8;
+                for y in 0..h as usize {
+                    let src = std::slice::from_raw_parts(
+                        base.add(offset + y * stride as usize),
+                        (w * 4) as usize,
+                    );
+                    let dst = &mut rgba[y * w as usize * 4..(y + 1) * w as usize * 4];
+                    for x in 0..w as usize {
+                        dst[x * 4] = src[x * 4 + 2];
+                        dst[x * 4 + 1] = src[x * 4 + 1];
+                        dst[x * 4 + 2] = src[x * 4];
+                        dst[x * 4 + 3] = if is_argb { src[x * 4 + 3] } else { 255 };
+                    }
+                }
+            }
+            let mut shared = self.shared.lock().unwrap();
+            if shared.shm_frames == 0 && shared.dmabuf_frames == 0 {
+                log::info!("[wl] first frame via wl_shm {w}x{h}");
+            }
+            shared.shm_frames += 1;
+            return Some(Frame { width: w as u32, height: h as u32, rgba });
+        }
+        let info = self.buffers.get(&id)?;
+        let (format, y_invert) = match &info.kind {
+            BufferKind::Dmabuf { format, y_invert, .. } => (*format, *y_invert),
+            BufferKind::Shm { .. } => return None,
+        };
+        // Lazy EGL setup on the first dmabuf frame; if it fails,
+        // refuse every dmabuf buffer afterwards (Chrome falls
+        // back to wl_shm) instead of retrying the dlopen on each
+        // frame.
+        if self.dmabuf_reader.is_none() && !self.dmabuf_unavailable {
+            match DmabufReader::new() {
+                Ok(r) => self.dmabuf_reader = Some(r),
+                Err(e) => {
+                    self.dmabuf_unavailable = true;
+                    self.shared.lock().unwrap().dmabuf_last_error = e.clone();
+                    log::warn!(
+                        "[wl] dmabuf: EGL reader unavailable: {e} (shm fallback)"
+                    );
                 }
             }
         }
-        Some(Frame { width: w as u32, height: h as u32, rgba })
+        let Some(reader) = self.dmabuf_reader.as_mut() else {
+            self.shared.lock().unwrap().dmabuf_import_failures += 1;
+            return None;
+        };
+        // `planes` borrows self.buffers while `reader` borrows
+        // self.dmabuf_reader: disjoint fields, so both borrows
+        // coexist.
+        let info = self.buffers.get(&id)?;
+        let planes = match &info.kind {
+            BufferKind::Dmabuf { planes, .. } => planes,
+            BufferKind::Shm { .. } => return None,
+        };
+        match reader.read(planes, w, h, format, y_invert) {
+            Some(rgba) => {
+                let mut shared = self.shared.lock().unwrap();
+                if shared.dmabuf_frames == 0 {
+                    log::info!(
+                        "[wl] first frame via dmabuf {w}x{h} format={format:#x} modifier={:#x}",
+                        planes.first().map(|p| p.modifier).unwrap_or(0)
+                    );
+                }
+                shared.dmabuf_frames += 1;
+                Some(Frame { width: w as u32, height: h as u32, rgba })
+            }
+            None => {
+                self.shared.lock().unwrap().dmabuf_import_failures += 1;
+                self.shared.lock().unwrap().dmabuf_last_error = reader.last_error.clone();
+                None
+            }
+        }
     }
 
     /// Drop a destroyed pool's mapping once no buffer references it.
@@ -805,7 +1484,10 @@ impl CompositorState {
             .get(pool_id)
             .map(|p| p.destroyed)
             .unwrap_or(false)
-            && !self.buffers.values().any(|b| &b.pool == pool_id);
+            && !self.buffers.values().any(|b| match &b.kind {
+                BufferKind::Shm { pool, .. } => pool == pool_id,
+                BufferKind::Dmabuf { .. } => false,
+            });
         if orphaned {
             if let Some(p) = self.pools.remove(pool_id) {
                 munmap_shm(p.ptr, p.len);
@@ -1211,6 +1893,343 @@ impl GlobalDispatch<WlShm, ()> for CompositorState {
     }
 }
 
+impl GlobalDispatch<ZwpLinuxDmabufV1, ()> for CompositorState {
+    fn bind(
+        _state: &mut CompositorState,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwpLinuxDmabufV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, CompositorState>,
+    ) {
+        let dmabuf = data_init.init(resource, ());
+        // format / modifier events are deprecated at interface
+        // version 4 and must not be sent to v4+ clients (they use
+        // feedback instead). Only legacy (< 4) clients get them.
+        if dmabuf.version() < 4 {
+            for format in [DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888] {
+                dmabuf.format(format);
+                for modifier in [
+                    DRM_FORMAT_MOD_LINEAR,
+                    DRM_FORMAT_MOD_X_TILED,
+                    DRM_FORMAT_MOD_INVALID,
+                ] {
+                    dmabuf.modifier(
+                        format,
+                        (modifier >> 32) as u32,
+                        modifier as u32,
+                    );
+                }
+            }
+        }
+        log::debug!("[wl] linux_dmabuf bind version={}", dmabuf.version());
+    }
+}
+
+impl CompositorState {
+    /// Send one full dmabuf feedback sequence (format table,
+    /// main device, one tranche, done) on a feedback object
+    /// Chrome requested. The tranche advertises the formats in
+    /// `DMABUF_FORMATS` on the DRM render node the EGL import
+    /// runs on. With no DRM node (no /dev/dri), no feedback is
+    /// sent: Chrome then has nothing to allocate from and falls
+    /// back to wl_shm.
+    fn send_dmabuf_feedback(&mut self, fb: &ZwpLinuxDmabufFeedbackV1) {
+        use std::os::unix::io::AsFd;
+        if self.dmabuf_device.is_none() {
+            self.dmabuf_device = drm_render_device();
+        }
+        let Some(device) = self.dmabuf_device.clone() else {
+            log::debug!("[wl] dmabuf feedback: no DRM render node, skipping");
+            return;
+        };
+        let table = dmabuf_format_table();
+        let Some(table_fd) = memfd_bytes("tvjp-dmabuf-formats", &table) else {
+            return;
+        };
+        fb.format_table(table_fd.as_fd(), table.len() as u32);
+        fb.main_device(device.clone());
+        fb.tranche_target_device(device);
+        fb.tranche_flags(zwp_linux_dmabuf_feedback_v1::TrancheFlags::empty());
+        let indices: Vec<u8> = (0..DMABUF_FORMATS.len() as u16)
+            .flat_map(|i| i.to_ne_bytes())
+            .collect();
+        fb.tranche_formats(indices);
+        fb.tranche_done();
+        fb.done();
+        log::debug!("[wl] dmabuf feedback sent ({} formats)", DMABUF_FORMATS.len());
+    }
+
+    /// Validate collected params for create / create_immed:
+    /// exactly one plane, a supported single-plane RGB format,
+    /// positive dimensions, sane stride/offset. Returns the
+    /// `y_invert` flag on success, or a rejection reason.
+    fn validate_dmabuf_params(
+        params: &DmabufParams,
+        width: i32,
+        height: i32,
+        format: u32,
+        flags: WEnum<zwp_linux_buffer_params_v1::Flags>,
+    ) -> Result<bool, &'static str> {
+        if params.planes.len() != 1 {
+            return Err("plane count != 1");
+        }
+        if !matches!(format, DRM_FORMAT_ARGB8888 | DRM_FORMAT_XRGB8888) {
+            return Err("unsupported format");
+        }
+        if width <= 0 || height <= 0 {
+            return Err("non-positive dimensions");
+        }
+        let p = &params.planes[0];
+        if p.plane_idx != 0 || p.stride < width as u32 * 4 {
+            return Err("bad plane idx or stride");
+        }
+        if !DMABUF_FORMATS
+            .iter()
+            .any(|(f, m)| *f == format && *m == p.modifier)
+        {
+            return Err("format+modifier not advertised");
+        }
+        // `y_invert` is flags bit 1; `interlaced` (bit 2) is
+        // rejected: the EGL readback has no deinterlacer.
+        // Unknown flag bits are decoded raw (WEnum::Unknown).
+        let flags_bits: u32 = match flags {
+            WEnum::Value(f) => f.bits(),
+            WEnum::Unknown(v) => v,
+        };
+        if flags_bits & 2 != 0 {
+            return Err("interlaced not supported");
+        }
+        Ok(flags_bits & 1 != 0)
+    }
+}
+
+impl Dispatch<ZwpLinuxDmabufV1, ()> for CompositorState {
+    fn request(
+        state: &mut CompositorState,
+        _client: &Client,
+        _resource: &ZwpLinuxDmabufV1,
+        request: zwp_linux_dmabuf_v1::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, CompositorState>,
+    ) {
+        match request {
+            zwp_linux_dmabuf_v1::Request::CreateParams { params_id } => {
+                let params = data_init.init(params_id, ());
+                log::debug!("[wl] dmabuf create_params {:?}", params.id());
+                state.dmabuf_params.insert(
+                    params.id(),
+                    DmabufParams { planes: Vec::new(), used: false },
+                );
+            }
+            zwp_linux_dmabuf_v1::Request::GetDefaultFeedback { id } => {
+                let fb = data_init.init(id, ());
+                log::debug!("[wl] dmabuf get_default_feedback {:?}", fb.id());
+                state.send_dmabuf_feedback(&fb);
+            }
+            zwp_linux_dmabuf_v1::Request::GetSurfaceFeedback { id, .. } => {
+                let fb = data_init.init(id, ());
+                log::debug!("[wl] dmabuf get_surface_feedback {:?}", fb.id());
+                state.send_dmabuf_feedback(&fb);
+            }
+            zwp_linux_dmabuf_v1::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpLinuxBufferParamsV1, ()> for CompositorState {
+    fn request(
+        state: &mut CompositorState,
+        client: &Client,
+        resource: &ZwpLinuxBufferParamsV1,
+        request: zwp_linux_buffer_params_v1::Request,
+        _data: &(),
+        dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, CompositorState>,
+    ) {
+        let id = resource.id();
+        match request {
+            zwp_linux_buffer_params_v1::Request::Add {
+                fd,
+                plane_idx,
+                offset,
+                stride,
+                modifier_hi,
+                modifier_lo,
+            } => {
+                let Some(params) = state.dmabuf_params.get_mut(&id) else {
+                    return;
+                };
+                if params.used {
+                    log::debug!("[wl] dmabuf add on used params");
+                    return;
+                }
+                if params.planes.iter().any(|p| p.plane_idx == plane_idx) {
+                    log::debug!("[wl] dmabuf add: plane {plane_idx} already set");
+                    return;
+                }
+                log::debug!(
+                    "[wl] dmabuf add plane={plane_idx} offset={offset} stride={stride} modifier={:#x}",
+                    ((modifier_hi as u64) << 32) | modifier_lo as u64
+                );
+                params.planes.push(DmabufPlane {
+                    fd,
+                    plane_idx,
+                    offset,
+                    stride,
+                    modifier: ((modifier_hi as u64) << 32) | modifier_lo as u64,
+                });
+            }
+            zwp_linux_buffer_params_v1::Request::Create { width, height, format, flags } => {
+                let Some(params) = state.dmabuf_params.remove(&id) else {
+                    return;
+                };
+                match Self::validate_dmabuf_params(&params, width, height, format, flags) {
+                    Ok(y_invert) => {
+                        match client.create_resource::<WlBuffer, (), CompositorState>(
+                            dhandle, 1, (),
+                        ) {
+                            Ok(buffer) => {
+                                log::info!(
+                                    "[wl] dmabuf create {width}x{height} format={format:#x}"
+                                );
+                                state.buffers.insert(
+                                    buffer.id(),
+                                    BufferInfo {
+                                        kind: BufferKind::Dmabuf {
+                                            planes: params.planes,
+                                            format,
+                                            y_invert,
+                                        },
+                                        width,
+                                        height,
+                                    },
+                                );
+                                resource.created(&buffer);
+                            }
+                            Err(e) => {
+                                log::warn!("[wl] dmabuf create: buffer alloc failed: {e:?}");
+                                resource.failed();
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        {
+                            let mut shared = state.shared.lock().unwrap();
+                            shared.dmabuf_rejected += 1;
+                            shared.dmabuf_last_error = format!(
+                                "dmabuf create rejected: {reason} ({width}x{height} format={format:#x} modifier={:#x})",
+                                params.planes.first().map(|p| p.modifier).unwrap_or(0)
+                            );
+                        }
+                        log::debug!(
+                            "[wl] dmabuf create rejected: {reason} ({width}x{height} format={format:#x})"
+                        );
+                        resource.failed();
+                    }
+                }
+            }
+            zwp_linux_buffer_params_v1::Request::CreateImmed {
+                buffer_id,
+                width,
+                height,
+                format,
+                flags,
+            } => {
+                let Some(params) = state.dmabuf_params.remove(&id) else {
+                    return;
+                };
+                // create_immed: the buffer object is created
+                // immediately; on import failure the server sends
+                // `failed` and the buffer stays invalid (its
+                // readback returns None, so the frame is dropped
+                // and Chrome falls back to wl_shm for the next
+                // frame) instead of killing the client.
+                let buffer = data_init.init(buffer_id, ());
+                match Self::validate_dmabuf_params(&params, width, height, format, flags) {
+                    Ok(y_invert) => {
+                        log::info!(
+                            "[wl] dmabuf create_immed {width}x{height} format={format:#x} modifier={:#x}",
+                            params.planes.first().map(|p| p.modifier).unwrap_or(0)
+                        );
+                        state.buffers.insert(
+                            buffer.id(),
+                            BufferInfo {
+                                kind: BufferKind::Dmabuf {
+                                    planes: params.planes,
+                                    format,
+                                    y_invert,
+                                },
+                                width,
+                                height,
+                            },
+                        );
+                    }
+                    Err(reason) => {
+                        {
+                            let mut shared = state.shared.lock().unwrap();
+                            shared.dmabuf_rejected += 1;
+                            shared.dmabuf_last_error = format!(
+                                "dmabuf create_immed rejected: {reason} ({width}x{height} format={format:#x} modifier={:#x})",
+                                params.planes.first().map(|p| p.modifier).unwrap_or(0)
+                            );
+                        }
+                        log::debug!(
+                            "[wl] dmabuf create_immed rejected: {reason} ({width}x{height} format={format:#x})"
+                        );
+                        // Register the buffer as a zero-plane
+                        // dmabuf so a later attach of it reads
+                        // back as None instead of "unknown
+                        // buffer".
+                        state.buffers.insert(
+                            buffer.id(),
+                            BufferInfo {
+                                kind: BufferKind::Dmabuf {
+                                    planes: Vec::new(),
+                                    format,
+                                    y_invert: false,
+                                },
+                                width,
+                                height,
+                            },
+                        );
+                        resource.failed();
+                    }
+                }
+            }
+            zwp_linux_buffer_params_v1::Request::Destroy => {}
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut CompositorState,
+        _client: ClientId,
+        resource: &ZwpLinuxBufferParamsV1,
+        _data: &(),
+    ) {
+        state.dmabuf_params.remove(&resource.id());
+    }
+}
+
+impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for CompositorState {
+    fn request(
+        _state: &mut CompositorState,
+        _client: &Client,
+        _resource: &ZwpLinuxDmabufFeedbackV1,
+        _request: zwp_linux_dmabuf_feedback_v1::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, CompositorState>,
+    ) {
+        // The feedback object has no requests other than destroy,
+        // which needs no server action (nothing is stored per
+        // feedback object).
+    }
+}
+
 impl GlobalDispatch<WlSeat, ()> for CompositorState {
     fn bind(
         _state: &mut CompositorState,
@@ -1544,7 +2563,16 @@ impl Dispatch<WlShmPool, ()> for CompositorState {
                 let buffer = data_init.init(id, ());
                 state.buffers.insert(
                     buffer.id(),
-                    BufferInfo { pool: resource.id(), offset, width, height, stride, format },
+                    BufferInfo {
+                        kind: BufferKind::Shm {
+                            pool: resource.id(),
+                            offset,
+                            stride,
+                            format,
+                        },
+                        width,
+                        height,
+                    },
                 );
             }
             wl_shm_pool::Request::Resize { size } => {
@@ -1587,7 +2615,10 @@ impl Dispatch<WlBuffer, ()> for CompositorState {
 
     fn destroyed(state: &mut CompositorState, _client: ClientId, resource: &WlBuffer, _data: &()) {
         if let Some(info) = state.buffers.remove(&resource.id()) {
-            state.reap_pool(&info.pool);
+            if let BufferKind::Shm { pool, .. } = info.kind {
+                state.reap_pool(&pool);
+            }
+            // Dmabuf planes' fds close when the BufferInfo drops.
         }
     }
 }
@@ -5163,8 +6194,9 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
     /// the displayed frame can be read out of pixels without OCR)
     /// in a real Chrome through the embedded server, then polls
     /// `frame_serial()` about every 1 ms and decodes the frame
-    /// number out of each newly presented wl_shm buffer
-    /// (`latest_frame`). The presented buffer is what the GUI
+    /// number out of each newly presented buffer (wl_shm or
+    /// dmabuf, whichever Chrome used) (`latest_frame`). The
+    /// presented buffer is what the GUI
     /// uploads to the egui tile texture, so this measures the
     /// display path; a WebDriver screenshot would bypass it and
     /// prove nothing. Each presented frame is matched against the
@@ -5174,10 +6206,17 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
     ///
     /// Verdict thresholds (see the FRAMELAG lines): a healthy
     /// pipeline shows a mean lag inside one frame interval
-    /// (~16.7 ms at 60 fps) — rAF to commit is sub-frame. A mean
-    /// lag over 25 ms (~1.5 frames) or a p95 over 50 ms (~3 frames)
-    /// counts as lag present and is the trigger for the dma-buf work
-    /// (Phase B). The test itself only asserts measurement
+    /// (~16.7 ms at 60 fps) — rAF to commit is sub-frame. Phase A
+    /// measured a bimodal mean of ~7 ms and ~22-23 ms (one frame
+    /// apart, a BeginFrame phase difference) and judged it with
+    /// the old lenient thresholds (mean > 25 ms or p95 > 50 ms);
+    /// Kimura judged those thresholds too lenient
+    /// ("判定閾値高くない？"), so Phase B tightened them: a mean
+    /// lag over one frame (16.7 ms) or a p95 over two frames
+    /// (33.4 ms) counts as lag present. The ~22-23 ms high-lag
+    /// mode is lag under this threshold, and whether the dmabuf
+    /// path (Phase B) brings it down is the after-measurement
+    /// question. The test itself only asserts measurement
     /// validity (page animates, decode is exact, frames arrive);
     /// the lag verdict is printed, not asserted.
     ///
@@ -5517,9 +6556,13 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
                 max / frame_ms,
                 min / frame_ms
             );
-            let lag_present = mean > 25.0 || p95 > 50.0;
+            // One frame of lag (16.7 ms at 60 fps) counts as lag
+            // present (Phase B threshold, tightened from the Phase
+            // A mean > 25 ms / p95 > 50 ms: the ~22-23 ms high-lag
+            // mode is ~1.4 frames and must be flagged).
+            let lag_present = mean > 16.7 || p95 > 33.4;
             eprintln!(
-                "FRAMELAG verdict: {} (threshold: mean > 25 ms or p95 > 50 ms)",
+                "FRAMELAG verdict: {} (threshold: mean > 16.7 ms or p95 > 33.4 ms)",
                 if lag_present {
                     "LAG PRESENT"
                 } else {
@@ -5527,6 +6570,11 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
                 }
             );
         }
+        let (dmabuf_frames, shm_frames, dmabuf_failures, dmabuf_rejected, dmabuf_error) =
+            server.buffer_stats();
+        eprintln!(
+            "FRAMELAG buffers: dmabuf_frames={dmabuf_frames} shm_frames={shm_frames} dmabuf_import_failures={dmabuf_failures} dmabuf_rejected={dmabuf_rejected} dmabuf_last_error={dmabuf_error}"
+        );
 
         let _ = driver.quit().await;
         let _ = child.kill();
