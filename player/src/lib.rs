@@ -477,23 +477,13 @@ fn tv_player_stop_inner(player: *mut TvPlayer) -> *mut c_void {
     // was exactly this detach warning). Return null instead, like the
     // decode-detach path above; the caller leaks the ctx.
     let mut fwd_ok = true;
-    if let Some(h) = p
-        .event_fwd
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
+    if let Some(h) = p.event_fwd.lock().unwrap_or_else(|e| e.into_inner()).take() {
         if !join_timeout(h, 2) {
             log::warn!("event forwarder did not exit in 2s, detaching");
             fwd_ok = false;
         }
     }
-    if let Some(h) = p
-        .audio_fwd
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
+    if let Some(h) = p.audio_fwd.lock().unwrap_or_else(|e| e.into_inner()).take() {
         if !join_timeout(h, 2) {
             log::warn!("audio forwarder did not exit in 2s, detaching");
             fwd_ok = false;
