@@ -4418,6 +4418,322 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
         probe_ime_eval_cost_heavy_run().await;
     }
 
+
+    /// Reload → show comment sidebar → click comment input,
+    /// repeated (observational): Kimura's reproduction procedure
+    /// for the intermittent ABEMA instability (hover goes choppy,
+    /// then disabled; the right sidebar disappears and reappears;
+    /// the comments themselves become unstable) right after
+    /// clicking the comment input in the right sidebar. The
+    /// previous investigation (475c72a) ruled out the tvjp-side
+    /// suspects by measurement — no resize flapping, no sidebar
+    /// toggle at fixed widths, the IME-polling eval is light even
+    /// on ABEMA's heavy DOM — leaving ABEMA-side re-render on
+    /// focus as the most likely candidate, unverified.
+    /// This probe repeats Kimura's procedure ~10 times in the
+    /// nested weston (Embedded Wayland Server path) and watches,
+    /// per cycle, whether the sidebar is re-mounted (node
+    /// identity), hidden, or resized right after the click,
+    /// whether focus is lost, and whether :hover still applies
+    /// afterwards. Logged out, ABEMA has no comment input, so a
+    /// synthetic input is appended to the sidebar (as in
+    /// probe_ime_eval_cost_heavy). The click is a WebDriver
+    /// action-chain click (CDP-injected pointer events), NOT a
+    /// real pointer click through tvjp's Wayland server, and the
+    /// nested environment has no fcitx5 — so this probe tests the
+    /// page-side focus re-render, not the real pointer path or
+    /// the IME bridge.
+    /// Run:
+    ///   cargo test --release --features wayland probe_abema_reload_click -- \
+    ///     --ignored --nocapture --test-threads=1
+    const ABEMA_RELOAD_CLICK_SETUP_JS: &str = r#"return (() => {
+  const panel = document.querySelector('.com-tv-FeedSidePanel') || document.querySelector('.c-tv-NowOnAirContainer__side-panel');
+  const cont = document.querySelector('.com-tv-FeedSidePanel__contents');
+  let tabClicked = false;
+  if (cont && cont.childElementCount === 0) {
+    const tab = Array.from(document.querySelectorAll('button')).find(b => (b.textContent || '').includes('コメント') && b.getBoundingClientRect().width > 0);
+    if (tab) { tab.click(); tabClicked = true; }
+  }
+  let el = panel ? panel.querySelector('textarea, input[type="text"], input:not([type])') : null;
+  if (!el) {
+    const vis = Array.from(document.querySelectorAll('textarea, input[type="text"], input:not([type])')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+    el = vis[0] || null;
+  }
+  let synthetic = false;
+  if (!el) {
+    el = document.createElement('input');
+    el.type = 'text'; el.id = 'tvjp-probe-comment-input'; el.value = 'テスト';
+    el.style.cssText = 'display:block;width:200px;height:30px;margin:8px;box-sizing:border-box;';
+    const host = panel || document.body;
+    if (host.firstChild) host.insertBefore(el, host.firstChild); else host.appendChild(el);
+    el.scrollIntoView({block: 'nearest'});
+    synthetic = true;
+  }
+  const r = el.getBoundingClientRect();
+  const pr = panel ? panel.getBoundingClientRect() : null;
+  const cs = panel ? getComputedStyle(panel) : null;
+  window.__probeObs = {
+    sidebar: panel || null, contents: cont || null, input: el,
+    remounts: 0, hidden: 0, focusLost: 0, rectChanges: 0, vpChanges: 0,
+    wasHidden: false, wasUnfocused: false,
+    lastRect: panel ? {x: Math.round(pr.x), y: Math.round(pr.y), w: Math.round(pr.width), h: Math.round(pr.height), disp: cs.display, vis: cs.visibility} : null,
+    iw: window.innerWidth, ih: window.innerHeight
+  };
+  return JSON.stringify({synthetic, tabClicked, sidebar: !!panel, feedKids: cont ? cont.childElementCount : -1, inputRect: {x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height)}, activeIsInput: document.activeElement === el});
+})()"#;
+
+    const ABEMA_RELOAD_CLICK_OBS_JS: &str = r#"return (() => {
+  const o = window.__probeObs;
+  if (!o) return JSON.stringify({error: 'no-obs'});
+  const panel = document.querySelector('.com-tv-FeedSidePanel') || document.querySelector('.c-tv-NowOnAirContainer__side-panel');
+  const cont = document.querySelector('.com-tv-FeedSidePanel__contents');
+  const ev = [];
+  if (panel !== o.sidebar) { o.remounts++; ev.push('remount'); o.sidebar = panel; }
+  if (cont !== o.contents) { o.remounts++; ev.push('contents-remount'); o.contents = cont; }
+  if (o.input && !document.contains(o.input)) { ev.push('input-gone'); o.input = null; }
+  let cur = null;
+  if (panel) { const pr = panel.getBoundingClientRect(); const cs = getComputedStyle(panel); cur = {x: Math.round(pr.x), y: Math.round(pr.y), w: Math.round(pr.width), h: Math.round(pr.height), disp: cs.display, vis: cs.visibility}; }
+  const hidden = !panel || !cur || cur.disp === 'none' || cur.vis === 'hidden' || cur.w === 0;
+  if (hidden && !o.wasHidden) { o.hidden++; ev.push('hidden'); }
+  o.wasHidden = hidden;
+  const focused = o.input && document.activeElement === o.input;
+  if (!focused && !o.wasUnfocused) { o.focusLost++; ev.push('focus-lost'); }
+  o.wasUnfocused = !focused;
+  if (cur && o.lastRect && JSON.stringify(cur) !== JSON.stringify(o.lastRect)) { o.rectChanges++; ev.push('rect-changed'); }
+  o.lastRect = cur;
+  if (window.innerWidth !== o.iw || window.innerHeight !== o.ih) { o.vpChanges++; ev.push('viewport-changed'); o.iw = window.innerWidth; o.ih = window.innerHeight; }
+  const hovers = document.querySelectorAll(':hover');
+  const hov = hovers[hovers.length - 1];
+  return JSON.stringify({ev, remounts: o.remounts, hidden: o.hidden, focusLost: o.focusLost, rectChanges: o.rectChanges, vpChanges: o.vpChanges, sidebar: cur, feedKids: cont ? cont.childElementCount : -1, feedScrollH: cont ? cont.scrollHeight : -1, iw: window.innerWidth, ih: window.innerHeight, active: document.activeElement ? (document.activeElement.tagName + '#' + (document.activeElement.id || '')) : 'none', hover: hov ? (hov.tagName + '.' + (typeof hov.className === 'string' ? hov.className : '').slice(0, 40)) : 'none'});
+})()"#;
+
+    const ABEMA_RELOAD_CLICK_HOVER_JS: &str = r#"return (() => {
+  const cont = document.querySelector('.com-tv-FeedSidePanel__contents');
+  let t = null;
+  if (cont) { for (const c of cont.children) { const r = c.getBoundingClientRect(); if (r.width > 0 && r.height > 0) { t = c; break; } } }
+  if (!t) t = document.querySelector('.com-tv-FeedSidePanel');
+  if (!t) return JSON.stringify({target: null});
+  const r = t.getBoundingClientRect();
+  return JSON.stringify({target: t.tagName + '.' + (typeof t.className === 'string' ? t.className : '').slice(0, 40), x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), bgBefore: getComputedStyle(t).backgroundColor});
+})()"#;
+
+    const ABEMA_RELOAD_CLICK_HOVER_CHECK_JS: &str = r#"return (() => {
+  const hovers = document.querySelectorAll(':hover');
+  const hov = hovers[hovers.length - 1];
+  const cont = document.querySelector('.com-tv-FeedSidePanel__contents');
+  let t = null;
+  if (cont) { for (const c of cont.children) { const r = c.getBoundingClientRect(); if (r.width > 0 && r.height > 0) { t = c; break; } } }
+  if (!t) t = document.querySelector('.com-tv-FeedSidePanel');
+  return JSON.stringify({hoverLeaf: hov ? (hov.tagName + '.' + (typeof hov.className === 'string' ? hov.className : '').slice(0, 40)) : 'none', targetIsHovered: t ? Array.from(hovers).includes(t) : false, bgAfter: t ? getComputedStyle(t).backgroundColor : null});
+})()"#;
+
+    async fn probe_abema_reload_click_run() {
+        // The probe JS returns JSON.stringify(...) (a JSON string),
+        // so unwrap one level before reading fields.
+        fn inner(v: &serde_json::Value) -> serde_json::Value {
+            v.as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| v.clone())
+        }
+        async fn wait_for_video(driver: &thirtyfour::WebDriver) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                let v = probe_eval(driver, "return (document.readyState === 'complete' && !!document.querySelector('video')) ? 'yes' : 'no';").await;
+                if v.as_str() == Some("yes") {
+                    return true;
+                }
+                if Instant::now() > deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+        async fn dismiss_later(driver: &thirtyfour::WebDriver) -> serde_json::Value {
+            probe_eval(driver, "return (() => { const b = Array.from(document.querySelectorAll('button')).find(b => (b.textContent||'').trim() === 'あとで' && b.getBoundingClientRect().width > 0); if (b) { b.click(); return 'clicked-later'; } return 'no-later-button'; })();").await
+        }
+        let server = EmbeddedServer::start().expect("start embedded server");
+        server.set_size(1280, 720);
+        let dir = std::env::temp_dir()
+            .join(format!("tvjp-wl-probe-reload-click-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("probe dir");
+        let chromedriver = crate::chrome::chromedriver_binary().expect("chromedriver not found");
+        let chrome_bin = crate::chrome::chrome_binary().expect("chrome not found");
+        let port = probe_free_port();
+        let cd_err = std::fs::File::create(dir.join("chromedriver.log")).expect("cd log");
+        let mut child = std::process::Command::new(&chromedriver)
+            .arg(format!("--port={port}"))
+            .env("WAYLAND_DISPLAY", server.socket_name())
+            .env("XDG_RUNTIME_DIR", EmbeddedServer::runtime_dir())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(cd_err))
+            .spawn()
+            .expect("spawn chromedriver");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+                break;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("chromedriver did not listen in 15 s");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let profile = dir.join("profile");
+        let url = "https://abema.tv/now-on-air/abema-news";
+        let mut caps = thirtyfour::DesiredCapabilities::chrome();
+        {
+            use thirtyfour::common::capabilities::chromium::ChromiumLikeCapabilities;
+            caps.set_binary(&chrome_bin).expect("set_binary");
+            caps.add_arg(&format!("--user-data-dir={}", profile.display())).expect("arg");
+            caps.add_arg(&format!("--app={url}")).expect("arg");
+            caps.add_arg("--ozone-platform=wayland").expect("arg");
+            caps.add_arg("--window-size=1280,720").expect("arg");
+            caps.add_arg("--no-first-run").expect("arg");
+            caps.add_arg("--password-store=basic").expect("arg");
+            caps.add_arg("--disable-blink-features=AutomationControlled").expect("arg");
+            caps.add_exclude_switch("enable-automation").expect("arg");
+        }
+        let driver = tokio::time::timeout(
+            Duration::from_secs(60),
+            thirtyfour::WebDriver::new(&format!("http://127.0.0.1:{port}"), caps),
+        )
+        .await
+        .expect("webdriver new timeout")
+        .expect("webdriver new failed");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !server.toplevel_mapped() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        eprintln!("PROBE [reload-click] toplevel_mapped={}", server.toplevel_mapped());
+        const CYCLES: u32 = 10;
+        let mut anomalous_cycles = 0u32;
+        let mut hover_fail_cycles = 0u32;
+        let mut tot_remounts = 0u32;
+        let mut tot_hidden = 0u32;
+        let mut tot_focus_lost = 0u32;
+        let mut tot_rect = 0u32;
+        let mut tot_vp = 0u32;
+        for cycle in 1..=CYCLES {
+            if cycle > 1 {
+                eprintln!("PROBE [reload-click] cycle {cycle}: reloading {url}");
+                if let Err(e) = driver.goto(url).await {
+                    eprintln!("PROBE [reload-click] cycle {cycle}: goto failed: {e:#}");
+                    continue;
+                }
+            }
+            let loaded = wait_for_video(&driver).await;
+            eprintln!("PROBE [reload-click] cycle {cycle}: page loaded (video present)={loaded}");
+            if !loaded {
+                continue;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let dismiss = dismiss_later(&driver).await;
+            eprintln!("PROBE [reload-click] cycle {cycle}: dismiss-later={dismiss:?}");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let setup = inner(&probe_eval(&driver, ABEMA_RELOAD_CLICK_SETUP_JS).await);
+            eprintln!("PROBE [reload-click] cycle {cycle}: setup={setup}");
+            let rect = setup.get("inputRect");
+            let (cx, cy) = match rect {
+                Some(r) => (
+                    r.get("x").and_then(|v| v.as_i64()).unwrap_or(0)
+                        + r.get("w").and_then(|v| v.as_i64()).unwrap_or(0) / 2,
+                    r.get("y").and_then(|v| v.as_i64()).unwrap_or(0)
+                        + r.get("h").and_then(|v| v.as_i64()).unwrap_or(0) / 2,
+                ),
+                None => {
+                    eprintln!("PROBE [reload-click] cycle {cycle}: no input rect, skipping");
+                    continue;
+                }
+            };
+            if cx < 0 || cy < 0 || cx >= 1280 || cy >= 720 {
+                eprintln!("PROBE [reload-click] cycle {cycle}: input centre ({cx},{cy}) outside viewport, skipping");
+                continue;
+            }
+            // Click the comment input with a real pointer click
+            // (WebDriver action chain: CDP-injected pointer events).
+            let click = tokio::time::timeout(
+                Duration::from_secs(10),
+                driver.action_chain().move_to(cx, cy).click().perform(),
+            )
+            .await;
+            eprintln!("PROBE [reload-click] cycle {cycle}: clicked input at ({cx},{cy}) -> {click:?}");
+            // Observe for ~8 s at 250 ms right after the click.
+            let mut c_remounts = 0u32;
+            let mut c_hidden = 0u32;
+            let mut c_focus = 0u32;
+            let mut c_rect = 0u32;
+            let mut c_vp = 0u32;
+            for s in 0..32 {
+                let snap = inner(&probe_eval(&driver, ABEMA_RELOAD_CLICK_OBS_JS).await);
+                let ev_empty = snap
+                    .get("ev")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.is_empty())
+                    .unwrap_or(true);
+                if !ev_empty {
+                    eprintln!("PROBE [reload-click] cycle {cycle} sample {s}: {snap}");
+                }
+                c_remounts = snap.get("remounts").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                c_hidden = snap.get("hidden").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                c_focus = snap.get("focusLost").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                c_rect = snap.get("rectChanges").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                c_vp = snap.get("vpChanges").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            // Hover check: move the mouse over a feed item and see
+            // whether :hover still applies afterwards.
+            let hov_target = inner(&probe_eval(&driver, ABEMA_RELOAD_CLICK_HOVER_JS).await);
+            let mut hover_ok = false;
+            if let (Some(hx), Some(hy)) = (
+                hov_target.get("x").and_then(|v| v.as_i64()),
+                hov_target.get("y").and_then(|v| v.as_i64()),
+            ) {
+                let mv = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    driver.action_chain().move_to(hx, hy).perform(),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let hov_check = inner(&probe_eval(&driver, ABEMA_RELOAD_CLICK_HOVER_CHECK_JS).await);
+                hover_ok = hov_check
+                    .get("targetIsHovered")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                eprintln!("PROBE [reload-click] cycle {cycle}: hover target={hov_target} move={mv:?} check={hov_check}");
+            } else {
+                eprintln!("PROBE [reload-click] cycle {cycle}: no hover target: {hov_target}");
+            }
+            if !hover_ok {
+                hover_fail_cycles += 1;
+            }
+            let anomalous = c_remounts > 0 || c_hidden > 0 || c_focus > 0 || c_rect > 0 || c_vp > 0 || !hover_ok;
+            if anomalous {
+                anomalous_cycles += 1;
+            }
+            tot_remounts += c_remounts;
+            tot_hidden += c_hidden;
+            tot_focus_lost += c_focus;
+            tot_rect += c_rect;
+            tot_vp += c_vp;
+            eprintln!("PROBE [reload-click] cycle {cycle}: SUMMARY remounts={c_remounts} hidden={c_hidden} focusLost={c_focus} rectChanges={c_rect} vpChanges={c_vp} hoverOk={hover_ok} anomalous={anomalous}");
+        }
+        let _ = driver.quit().await;
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("PROBE [reload-click] done: {CYCLES} cycles, anomalous={anomalous_cycles}, hoverFail={hover_fail_cycles}, totals remounts={tot_remounts} hidden={tot_hidden} focusLost={tot_focus_lost} rectChanges={tot_rect} vpChanges={tot_vp}");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn probe_abema_reload_click() {
+        probe_abema_reload_click_run().await;
+    }
+
+
     /// What keymap does the server actually send, and what keysym
     /// does xkbcommon give for the keycodes we send? (Prints the
     /// keymap excerpt + keysyms for 38/46/48/56.)
