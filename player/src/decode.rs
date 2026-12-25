@@ -26,6 +26,7 @@ use ffmpeg_next::format::sample::{Sample, Type as SampleType};
 use ffmpeg_next::media::Type;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver as MpscReceiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -204,10 +205,53 @@ fn tee_loop(src_path: String, dst_path: String, arib_tx: SyncSender<Vec<u8>>) {
 }
 
 fn is_fifo(path: &str) -> bool {
-    use std::os::unix::fs::FileTypeExt;
     std::fs::metadata(path)
         .map(|m| m.file_type().is_fifo())
         .unwrap_or(false)
+}
+
+/// Create a FIFO at `path` with mode 0600 via `libc::mkfifo` (no
+/// external `mkfifo` command) and verify it afterwards: it must be a
+/// FIFO owned by our euid with exactly mode 0600, checked with
+/// `symlink_metadata` so a pre-planted symlink is never followed.
+/// A stale same-named path is removed and creation retried once;
+/// anything else is an error and the caller continues without the
+/// FIFO (the existing best-effort behaviour for the tee).
+fn create_tee_fifo(path: &str) -> Result<()> {
+    for attempt in 0..2 {
+        let cpath = std::ffi::CString::new(path).context("FIFO path contains NUL")?;
+        let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+        if rc == 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("cannot chmod {path}"))?;
+            return verify_tee_fifo(path);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 {
+            // Stale path from an earlier run (or a planted one):
+            // remove the directory entry itself (never follows a
+            // symlink) and retry once.
+            std::fs::remove_file(path)
+                .with_context(|| format!("cannot remove stale {path}"))?;
+            continue;
+        }
+        return Err(e).with_context(|| format!("mkfifo {path} failed"));
+    }
+    anyhow::bail!("mkfifo {path} failed")
+}
+
+fn verify_tee_fifo(path: &str) -> Result<()> {
+    let md = std::fs::symlink_metadata(path).with_context(|| format!("cannot stat {path}"))?;
+    if !md.file_type().is_fifo() {
+        anyhow::bail!("{path} is not a FIFO");
+    }
+    if md.uid() != unsafe { libc::geteuid() } {
+        anyhow::bail!("{path} is not owned by the current user");
+    }
+    if md.mode() & 0o777 != 0o600 {
+        anyhow::bail!("{path} has mode {:o}, expected 600", md.mode() & 0o777);
+    }
+    Ok(())
 }
 
 /// Convert a frame PTS (in `tb` seconds per unit) to seconds on the
@@ -248,19 +292,13 @@ pub(crate) fn decode_loop(
     // Live (FIFO): tee the bytes to the arib demuxer.
     // File: the arib demuxer opens the file itself.
     let mut ffmpeg_url = ts_url.to_string();
+    // Tee FIFO created below (if any); removed once the decoder is done.
+    let mut tee_fifo_created: Option<String> = None;
     if enable_arib {
         if is_fifo(ts_url) {
             let (arib_tx, arib_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(512);
             let tee_fifo = format!("{ts_url}.tee");
-            if std::path::Path::new(&tee_fifo).exists() {
-                let _ = std::fs::remove_file(&tee_fifo);
-            }
-            if std::process::Command::new("mkfifo")
-                .arg(&tee_fifo)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-            {
+            if create_tee_fifo(&tee_fifo).is_ok() {
                 let src = ts_url.to_string();
                 let dst = tee_fifo.clone();
                 thread::spawn(move || tee_loop(src, dst, arib_tx));
@@ -274,7 +312,8 @@ pub(crate) fn decode_loop(
                         tx2,
                     )
                 });
-                ffmpeg_url = tee_fifo;
+                ffmpeg_url = tee_fifo.clone();
+                tee_fifo_created = Some(tee_fifo);
             } else {
                 log::warn!("arib: could not create tee FIFO, continuing without SI");
             }
@@ -289,7 +328,7 @@ pub(crate) fn decode_loop(
         }
     }
 
-    if let Err(e) = run_decoder(
+    let decode_result = run_decoder(
         &ffmpeg_url,
         audio_rate,
         audio_channels,
@@ -298,7 +337,13 @@ pub(crate) fn decode_loop(
         audio_tx,
         stop_flag,
         stats,
-    ) {
+    );
+    // The tee FIFO is ours; remove it now that the decoder is done
+    // (previously it leaked next to the input).
+    if let Some(tee) = tee_fifo_created {
+        let _ = std::fs::remove_file(tee);
+    }
+    if let Err(e) = decode_result {
         log::error!("decoder error: {e:#}");
         let _ = tx.send(Ev::Error(format!("{e:#}")));
         return;
@@ -722,5 +767,70 @@ fn drain_audio(
         if audio_tx.send(AudioChunk { pts, samples }).is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("tvjp-tee-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn tee_fifo_is_0600_fifo_owned_by_euid() {
+        let dir = scratch("mode");
+        let path = dir.join("t.tee");
+        create_tee_fifo(path.to_str().unwrap()).unwrap();
+        let md = std::fs::symlink_metadata(&path).unwrap();
+        assert!(md.file_type().is_fifo());
+        assert_eq!(md.mode() & 0o777, 0o600, "tee FIFO must be 0600");
+        assert_eq!(md.uid(), unsafe { libc::geteuid() });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tee_fifo_replaces_stale_path_but_never_follows_symlink() {
+        let dir = scratch("stale");
+        // Stale regular file at the tee path: removed, FIFO created.
+        let stale = dir.join("s.tee");
+        std::fs::write(&stale, b"stale").unwrap();
+        create_tee_fifo(stale.to_str().unwrap()).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&stale)
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+        // Symlink at the tee path pointing at a victim file: the link
+        // itself is removed and replaced by a FIFO; the victim is
+        // untouched.
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"victim").unwrap();
+        let link = dir.join("l.tee");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        create_tee_fifo(link.to_str().unwrap()).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tee_fifo_in_missing_dir_fails() {
+        let dir = scratch("missing");
+        let path = dir.join("no-such-dir").join("t.tee");
+        assert!(create_tee_fifo(path.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
