@@ -953,6 +953,23 @@ pub struct ChromeState {
     pub drive_gen: u64,
 }
 
+/// Driver health check: how often the driver thread probes
+/// chromedriver (TCP connect) and the Chrome process, and how many
+/// consecutive failures confirm the backend is dead. Three
+/// consecutive failures (~1.5 s at a 500 ms tick) confirm death:
+/// a single failed probe can be a transient hiccup, so one failure
+/// never kills the session. No auto-restart: once the driver
+/// reports dead, the GUI offers a manual restart button
+/// (see app.rs `poll_chrome_death`).
+const CHROME_HEALTH_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+const CHROME_HEALTH_CHECK_MAX_FAILURES: u32 = 3;
+/// Bound for joining the driver thread in `ChromeBackend::close`.
+/// The thread's own cleanup is bounded (quit 10 s + kills), so
+/// this is only a backstop; on expiry the join is handed to a
+/// detached thread with a warning instead of blocking the GUI
+/// forever.
+const CHROME_CLOSE_JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+
 enum ChromeCmd {
     Navigate {
         url: String,
@@ -1675,6 +1692,15 @@ impl ChromeBackend {
         self.state.lock().unwrap().clone()
     }
 
+    /// Is the driver thread still running? False once it has
+    /// exited (cleanly or by panicking). The GUI uses it to notice
+    /// a dead driver thread whose state snapshot never got a
+    /// `running = false` update (a panic leaves the last snapshot
+    /// untouched).
+    pub fn thread_alive(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
     /// The embedded Wayland server, if Chrome runs through it
     /// (Wayland session + `wayland` feature). The GUI polls it for
     /// frames and forwards tile input to it.
@@ -1694,9 +1720,13 @@ impl ChromeBackend {
         if let Some(h) = self.handle.take() {
             // The driver thread bounds its own cleanup (quit timeout,
             // then kills chromedriver), so this join is short in
-            // practice. If it ever hangs, the process exit cleans up.
-            if h.join().is_err() {
-                log::warn!("chrome driver thread panicked during close");
+            // practice. It is still bounded: on expiry the join is
+            // left to a detached thread (see `join_timeout`) instead
+            // of blocking the GUI thread forever.
+            if !join_timeout(h, CHROME_CLOSE_JOIN_TIMEOUT) {
+                log::warn!(
+                    "chrome driver thread did not stop in {CHROME_CLOSE_JOIN_TIMEOUT:?}; leaving the join to a detached thread"
+                );
             }
         }
     }
@@ -1706,6 +1736,22 @@ impl Drop for ChromeBackend {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// Join `handle`, waiting at most `timeout`. Returns true when the
+/// thread finished in time. On timeout the handle is handed to a
+/// detached thread that keeps waiting, so the caller is never
+/// blocked past `timeout` and the thread is still joined (not
+/// leaked) once it does finish.
+fn join_timeout(handle: std::thread::JoinHandle<()>, timeout: Duration) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if handle.join().is_err() {
+            log::warn!("chrome driver thread panicked");
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(timeout).is_ok()
 }
 
 /// JS: set the volume / muted flag on the page's main `<video>` and
@@ -1750,6 +1796,17 @@ fn video_volume_script(volume: f64, muted: bool) -> String {
 
 fn set_error(state: &Arc<Mutex<ChromeState>>, err: String) {
     state.lock().unwrap().last_error = Some(err);
+}
+
+/// Mark the backend dead: the driver thread is gone (or going),
+/// and the GUI should offer a manual restart instead of retrying
+/// against a dead driver. Sets `running = false` together with
+/// the error, so the GUI's `!running && last_error.is_some()`
+/// check fires.
+fn mark_dead(state: &Arc<Mutex<ChromeState>>, err: String) {
+    let mut st = state.lock().unwrap();
+    st.running = false;
+    st.last_error = Some(err);
 }
 
 fn clear_error(state: &Arc<Mutex<ChromeState>>) {
@@ -3637,6 +3694,10 @@ async fn run_driver(
     // Follow about twice a second, which would otherwise starve a
     // recv_timeout-based tick.
     let mut last_tick = std::time::Instant::now();
+    // Health-check state (see CHROME_HEALTH_CHECK_*): consecutive
+    // failed probes of chromedriver / the Chrome process.
+    let mut last_health_check = std::time::Instant::now();
+    let mut health_failures: u32 = 0;
 
     // Cleanup helper: quit the session (bounded), then kill chromedriver.
     //
@@ -3651,6 +3712,20 @@ async fn run_driver(
     // driver was resumed). A detached task cannot block this
     // thread; the runtime is shut down in the background afterwards
     // (see driver_thread), which drops the task.
+    // Abandon the session without waiting for quit: the driver
+    // is gone, so quit() would fail or hang, and dropping the
+    // WebDriver here would run thirtyfour's SyncDrop fallback
+    // (see shutdown_session), which blocks forever on an
+    // unresponsive driver. The quit runs detached; the process
+    // group kill at the end of run_driver ends Chrome anyway.
+    fn abandon_session(session: &mut Option<WebDriver>) {
+        if let Some(d) = session.take() {
+            tokio::spawn(async move {
+                let _ = d.quit().await;
+            });
+        }
+    }
+
     async fn shutdown_session(session: &mut Option<WebDriver>) {
         if let Some(d) = session.take() {
             let handle = tokio::spawn(async move { d.quit().await });
@@ -3910,6 +3985,54 @@ async fn run_driver(
         {
             last_tick = std::time::Instant::now();
             win.tick(&state);
+        }
+        // Health check (chromedriver liveness + Chrome process
+        // liveness), on a fixed ~500 ms schedule, independent of
+        // command traffic. A TCP connect to chromedriver, plus —
+        // while a session is open — whether any Chrome process
+        // still descends from it. Consecutive failures confirm
+        // death (see CHROME_HEALTH_CHECK_MAX_FAILURES); a single
+        // failure is ignored as transient. On death the session is
+        // abandoned (no quit: the driver is gone and a blocking
+        // quit would hang), the error is recorded, and the loop
+        // exits so the thread ends; the GUI notices
+        // `running == false && last_error.is_some()` (or the dead
+        // thread) and offers a manual restart. Never auto-restarts.
+        // (A navigation in flight blocks this loop for up to its
+        // 45 s timeout, so the check runs late then; the driver
+        // thread is busy, not dead, in that case.)
+        if last_health_check.elapsed() >= CHROME_HEALTH_CHECK_INTERVAL {
+            last_health_check = std::time::Instant::now();
+            let tcp_ok = TcpStream::connect(format!("127.0.0.1:{port}")).is_ok();
+            let chrome_ok = session.is_none() || !descendant_pids(child.id()).is_empty();
+            if tcp_ok && chrome_ok {
+                health_failures = 0;
+            } else {
+                health_failures += 1;
+                if !tcp_ok {
+                    log::debug!(
+                        "chrome health check: chromedriver TCP connect failed ({health_failures}/{CHROME_HEALTH_CHECK_MAX_FAILURES})"
+                    );
+                }
+                if !chrome_ok {
+                    log::debug!(
+                        "chrome health check: no Chrome process under chromedriver ({health_failures}/{CHROME_HEALTH_CHECK_MAX_FAILURES})"
+                    );
+                }
+                if health_failures >= CHROME_HEALTH_CHECK_MAX_FAILURES {
+                    let reason = if !tcp_ok {
+                        "chromedriver に接続できません"
+                    } else {
+                        "Chrome プロセスが終了しました"
+                    };
+                    mark_dead(
+                        &state,
+                        format!("{reason}。再生ボタンから Chrome を再起動できます。"),
+                    );
+                    abandon_session(&mut session);
+                    break;
+                }
+            }
         }
     }
     shutdown_session(&mut session).await;

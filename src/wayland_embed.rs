@@ -145,6 +145,11 @@ struct Shared {
     /// Last pointer position sent to Chrome (surface pixels).
     last_pointer: (f64, f64),
     clients: usize,
+    /// A client (Chrome) connected at least once. Together with
+    /// `clients == 0` this tells a Chrome crash apart from a
+    /// server that never got a client (e.g. Chrome failed to
+    /// start).
+    ever_connected: bool,
     toplevel_mapped: bool,
     /// Whether the toplevel is currently fullscreen (mirror of the
     /// toplevel's state, for the probe: it shows whether an F11 key
@@ -274,6 +279,16 @@ impl EmbeddedServer {
 
     pub fn clients(&self) -> usize {
         self.shared.lock().unwrap().clients
+    }
+
+    /// Chrome connected to this server at least once and is now
+    /// gone (all clients disconnected): the Chrome process died
+    /// or was closed. The GUI treats it like a dead backend and
+    /// offers a manual restart. (A server that never had a client
+    /// — e.g. Chrome failed to start — is not "gone".)
+    pub fn client_gone(&self) -> bool {
+        let s = self.shared.lock().unwrap();
+        s.ever_connected && s.clients == 0
     }
 
     pub fn toplevel_mapped(&self) -> bool {
@@ -649,7 +664,11 @@ fn run_server(
         while let Some(stream) = socket.accept()? {
             let data = Arc::new(ClientDataImpl { shared: shared.clone() });
             dh.insert_client(stream, data)?;
-            shared.lock().unwrap().clients += 1;
+            {
+                let mut s = shared.lock().unwrap();
+                s.clients += 1;
+                s.ever_connected = true;
+            }
         }
         while let Ok(ev) = state.input_rx.try_recv() {
             state.apply_input(ev);
