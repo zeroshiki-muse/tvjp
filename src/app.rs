@@ -508,18 +508,11 @@ impl ViewerApp {
                 self.stop_playback_inner(false);
                 self.start_chrome_channel(channel);
             }
-            #[cfg(feature = "servo")]
             "servo" => {
                 // Like selenium-chrome: a separate window, kept alive
                 // across servo->servo switches; stop everything else.
-                self.stop_playback_inner(false);
-                self.start_servo_channel(channel);
-            }
-            #[cfg(not(feature = "servo"))]
-            "servo" => {
-                // Like selenium-chrome: a separate window, kept alive
-                // across servo->servo switches; stop everything else.
-                // The dispatcher reports that Servo is disabled here.
+                // (When the servo feature is off, start_servo_channel
+                // reports that Servo is disabled.)
                 self.stop_playback_inner(false);
                 self.start_servo_channel(channel);
             }
@@ -1390,19 +1383,15 @@ impl ViewerApp {
     }
 
     /// Is the current web channel on the Servo backend?
-    #[cfg(feature = "servo")]
+    /// (Servo is compiled out of this build, so never.)
     fn is_servo_channel(&self) -> bool {
+        if !cfg!(feature = "servo") {
+            return false;
+        }
         self.current_web
             .as_ref()
             .map(|w| w.backend() == "servo")
             .unwrap_or(false)
-    }
-
-    /// Is the current web channel on the Servo backend?
-    /// (Servo is compiled out of this build, so never.)
-    #[cfg(not(feature = "servo"))]
-    fn is_servo_channel(&self) -> bool {
-        false
     }
 
     /// Is the current Chrome channel running through the embedded
