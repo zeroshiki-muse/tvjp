@@ -925,6 +925,30 @@ Servo バックエンドは、コードは残してあるが既定のビルド�
   Chrome が GPU バッファを使うようになったこと (shm コピー経路の
   削減) と、遅れの安定化にある。遅れ自体の改善は GUI 側の描画周期の
   短縮 (dmabuf 直結・部分更新等) が次の課題。
+  計測コード (2026-12-26、instrument feature、Tracy)：
+  GUI の logic()+draw 周期 (~25ms) の内訳を測るため、`instrument`
+  feature を追加した (`cargo build --features instrument` で有効化。
+  既定ビルドは不変で tracy-client はコンパイルされない)。zone は
+  logic / drain_events / tex_upload / chrome / ui で、frame_mark が
+  1 GUI フレームを区切る。`tracy-capture -o out.tracy -a 127.0.0.1
+  -s 35` で取得し `tracy-csvexport` で zone ごとの平均・最小・最大を
+  出す (src/instrument.rs 参照。`zone!` は同一スコープで 2 回使わない
+  こと)。測定結果 (nested weston + frame-lag ページ、loadavg ~12、
+  2 回)：tex_upload 平均 7.1 / 7.5ms が最大の zone で logic (平均
+  7.9 / 9.3ms) の大半を占める。ui 平均 2.0 / 3.7ms、chrome 0.045ms、
+  drain_events 0.005ms は小さい。logic+ui 以外の時間 (wgpu present /
+  vsync 待ち + eframe の待ち) は 1 フレームあたり約 14〜22ms。perf
+  record では CPU の約 45% が RGBA→ColorImage 変換
+  (from_rgba_unmultiplied) と memmove / memset (RGBA clone とサーバー側の
+  コピー) で、テクスチャ経路が CPU の主因である。Tracy を選んだ理由は、
+  壁時間の zone 区間が求める内訳そのもので、present / vsync 待ちは CPU
+  ではなく壁時間で決まるため perf のサンプリングだけでは帰属できないこと、
+  および Tracy は sysctl 設定に依存せず feature だけで動くこと。perf
+  events は kernel.perf_event_paranoid=1 (2026-12-26 に設定) で
+  自プロセスの stat / record / perf_event_open が使えるようになったが、
+  永続化の設定ファイルはなく再起動で既定値に戻る。Tracy のオーバーヘッドは
+  小さい (logic 周期は instrument あり ~31.6Hz・なし ~32.4Hz、約 2% で
+  誤差範囲。ベースライン 39.4Hz との差は負荷によるもの)。
   (2026-12-19 の修正。実機フィードバックの 3 件。
   (a) マウスのズレ: 原因は座標変換ではなく Chrome 自身のウィンドウ装飾
   だった。--app モードの Chrome は configure したサイズの周囲に装飾
