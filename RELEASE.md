@@ -52,6 +52,24 @@ PyPI への公開は OIDC (Trusted Publishing) で行うため、保存してお
 deb のバージョンは `scripts/build-deb.sh` が Cargo.toml から読み、
 Debian リビジョン `-1` を付ける（例：`0.7.1-1`）。
 
+## リリース前テスト
+
+タグを打つ前に、自動テストをまとめて実行するスクリプトがある。
+
+```sh
+scripts/pre-release-test.sh
+```
+
+実行するチェック：`cargo test --workspace --release`（既定 feature と
+`--no-default-features` の両方）、
+`cargo clippy --workspace --release --all-targets`、
+`cargo build -p tvjp --release`、
+`python/check_api.py`（ヘッドレス、`--play` なし）。
+`--with-play`（`--play-channel` でチャンネル指定可、既定 abema-news）を
+付けると実 Chrome でのライブ再生チェックも実行する（Chrome と
+ネットワークが必要）。DRM ライトテスト、weston GUI テスト、実機デスク
+トップでの確認は手動で行うこと。
+
 ## タグを打つ
 
 annotated タグを打って push する。
