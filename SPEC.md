@@ -855,23 +855,76 @@ Servo バックエンドは、コードは残してあるが既定のビルド�
   wayland-protocols 0.32 + xkbcommon。smithay は使っていない — 最小限
   のプロトコルだけなら wayland-server の直接実装で足り、依存関係と
   ビルド時間を抑えられるため)。提供するプロトコル: wl_compositor、
-  wl_shm、wl_output、wl_seat (ポインタ + キーボード)、xdg_shell、
+  wl_shm、zwp_linux_dmabuf_v1 (2026-12-26、Phase B。後述)、wl_output、
+  wl_seat (ポインタ + キーボード)、xdg_shell、
   wl_subcompositor、wl_data_device_manager (スタブ。クリップボード /
-  ドラッグ&ドロップは未実装)。zwp_linux_dmabuf_v1 は提供しないため
-  Chrome は wl_shm のソフトウェアバッファにフォールバックする (この
-  マシンでは動画デコードもソフトウェアのため問題にならない)。
+  ドラッグ&ドロップは未実装)。
   Chrome の起動: chromedriver に `WAYLAND_DISPLAY=<tvjp-wayland-<pid>>`
   と `XDG_RUNTIME_DIR` を渡し、Chrome に `--ozone-platform=wayland`
   を付ける (chromedriver 経由の起動時に環境変数・引数を渡す。`--app`
   と `--window-size` は X11 方式と同じ)。ソケットは
   `$XDG_RUNTIME_DIR/tvjp-wayland-<pid>` (XDG_RUNTIME_DIR が無い場合
   (SSH 経由の起動など) は `/run/user/<uid>` にフォールバック)。
-  合成: Chrome の wl_surface の shm バッファを読み、RGBA に変換して
+  合成: Chrome の wl_surface のバッファを読み、RGBA に変換して
   `web` テクスチャ (CEF と同じスロット) としてタイルに表示する。
+  dmabuf バッファは surfaceless EGL 経由で読み戻し、shm バッファは
+  プールを mmap して読む (dmabuf の節を参照)。
   フレームは toplevel サーフェス (とそのサブサーフェス。親のフレーム
   にブリット) のものだけを採用し、カーソル用の 24x24 サーフェスなど
   は採用しない。xdg_toplevel.configure でタイルのサイズを Chrome に
   伝え、リサイズに追従する。タイルにはアスペクト比を保ってフィットさせる。
+  dmabuf (2026-12-26、Phase B): フレーム遅れ測定 (次節) で平均
+  22〜23ms の高遅れモードが出たため、Chrome が GPU バッファを使う経路
+  を追加した。サーバーは zwp_linux_dmabuf_v1 バージョン 4 を提供する。
+  v4 で bind したクライアントには format / modifier イベントは送らず、
+  get_default_feedback / get_surface_feedback に対して main_device +
+  format_table + tranche (1 tranche) + done を送る。デバイスは
+  /dev/dri/renderD128 の dev_t。広告するフォーマットは ARGB8888 /
+  XRGB8888 × LINEAR / I915 X-tiled / INVALID。NV12 等のマルチプレーン
+  YUV は広告しない (シェーダ変換が要るため。Chrome の toplevel は RGB
+  なので不要)。create / create_immed は単一プレーン・広告済み
+  フォーマット+モディファイア・正の寸法・非インターレースのみ受け付け、
+  それ以外は failed イベントを返して Chrome を shm にフォールバック
+  させる (クライアントを kill しない)。取り込みは DmabufReader
+  (src/wayland_embed.rs): libEGL / libGLESv2 を libloading で開き
+  (リンク時依存なし。無ければ dmabuf を拒否して shm に戻る)、
+  surfaceless EGL コンテキストで EGLImage として import し FBO 経由で
+  glReadPixels して CPU の RGBA に戻す。GBM mmap は使わない (X-tiled
+  バッファは CPU から読めないため)。wgpu のデバイスは eframe 内にあり
+  サーバーから触れないため、wgpu への直接 import はしていない (既存の
+  Frame → egui テクスチャの経路をそのまま使う)。y_invert フラグが
+  立っているバッファだけ上下反転する (FBO 読み戻しはメモリ順を返すため、
+  通常バッファは反転不要。逆にしていた初期版ではプローブのデコードが
+  全滅した)。診断: EmbeddedServer::buffer_stats() が dmabuf / shm
+  フレーム数・import 失敗数・create 拒否数・最終エラー理由を返し、
+  プローブが FRAMELAG buffers 行で出す。
+  フレーム遅れプローブ (2026-12-26、Phase A/B):
+  `tests/frame_lag_probe.html` (rAF カウンタ。フレーム番号を 12 個の
+  on/off ブロック + 色ストリップにも符号化し、OCR なしで画素から読める)
+  と ignore 付きプローブ `probe_frame_lag_20s` (src/wayland_embed.rs
+  内)。実 Chrome を埋め込みサーバー経由で開き、frame_serial() を約
+  1ms 間隔でポーリングして提示済みバッファからフレーム番号をデコードし、
+  ページの履歴と照合して遅れ (ms・フレーム数) を出す。WebDriver の
+  スクリーンショットは使わない (提示経路を測れないため)。判定閾値は
+  Phase A では平均 > 25ms または p95 > 50ms だったが、緩すぎるとの指摘
+  を受け Phase B で平均 > 16.7ms または p95 > 33.4ms に厳しくした
+  (60Hz で 1 フレーム分の遅れを「遅れあり」とする)。Phase A (before、
+  shm、6 回 × 20 秒、1280x720): 平均 7.2 / 7.3 / 22.2 / 7.4 / 23.2 /
+  23.3ms、二峰性 (約 7ms と約 22〜23ms。Chrome の BeginFrame 位相に
+  よる 1 フレーム分のパイプライン位相差と判断)。Phase B (after、
+  dmabuf、6 回 × 20 秒、静かな状態: 開始時 loadavg 0.91、run 終了時
+  1 分 loadavg 2.75〜5.56): 平均 27.3 / 27.4 / 27.2 / 26.6 / 27.0 /
+  26.9ms (平均 27.1ms)、p95 32.4 / 32.5 / 32.6 / 31.5 / 32.4 /
+  31.9ms、表示 fps 56.5〜56.9、ページ fps 57。二峰性は消えたが、遅れは
+  改善せず、むしろ全ランが高遅れモード (~1.55 フレーム) に固定された
+  (新閾値では全ラン LAG PRESENT)。dmabuf 化でバッファ輸送は速くなった
+  はずだが、遅れの主因は別にある — 別調査で GUI の logic()+draw 周期
+  が約 25ms (~39Hz) と判明しており、提示までの 1 サイクル分がここで
+  決まる可能性が高い。EGL 読み戻しが commit 時に同期で入ることも
+  1 段増やしている疑いがある。dmabuf の価値は遅れの改善ではなく、
+  Chrome が GPU バッファを使うようになったこと (shm コピー経路の
+  削減) と、遅れの安定化にある。遅れ自体の改善は GUI 側の描画周期の
+  短縮 (dmabuf 直結・部分更新等) が次の課題。
   (2026-12-19 の修正。実機フィードバックの 3 件。
   (a) マウスのズレ: 原因は座標変換ではなく Chrome 自身のウィンドウ装飾
   だった。--app モードの Chrome は configure したサイズの周囲に装飾
