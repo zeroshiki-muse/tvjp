@@ -103,6 +103,14 @@ pub struct ViewerApp {
     /// first selenium-chrome channel. Kept alive across web->web
     /// switches; closed when leaving a web channel or on exit.
     chrome: Option<ChromeBackend>,
+    /// The Chrome backend died (chromedriver / Chrome process /
+    /// driver thread / Wayland client gone) and the backend has
+    /// been discarded. The status-bar play/stop toggle becomes a
+    /// manual "Chrome再起動" button until the user restarts it
+    /// (no auto-restart, per Kimura's decision 4). Set by
+    /// `poll_chrome_death`, cleared when a fresh backend starts
+    /// or the death no longer holds.
+    chrome_dead: bool,
     /// Screen rect of the video tile (content coordinates, points),
     /// captured each frame while a Chrome channel is active, so the
     /// Chrome window can be overlaid exactly on the tile.
@@ -358,6 +366,7 @@ impl ViewerApp {
             #[cfg(feature = "cef")]
             web: None,
             chrome: None,
+            chrome_dead: false,
             chrome_tile_rect: None,
             chrome_tile_geom_last: None,
             chrome_follow_last: None,
@@ -763,6 +772,8 @@ impl ViewerApp {
         self.web_volume_dirty = true;
         self.web_volume_tries = 0;
         self.loading = true;
+        // Fresh backend: no restart pending.
+        self.chrome_dead = false;
         log::info!("chrome channel -> {} {}", channel.id, channel.url);
     }
 
@@ -858,6 +869,71 @@ impl ViewerApp {
         self.pending_chrome_navigate = None;
     }
 
+    /// Notice a dead Chrome backend (called from logic() while a
+    /// Chrome channel is current): `running == false` with a
+    /// `last_error` (the driver thread gave up after the health
+    /// check confirmed chromedriver / Chrome death), a dead driver
+    /// thread, or — on the embedded Wayland server — Chrome
+    /// disconnecting (`client_gone`). Discards the backend
+    /// (`close_chrome`, so the next start can create a fresh one)
+    /// and raises `chrome_dead`, which turns the status-bar
+    /// play/stop toggle into a manual "Chrome再起動" button.
+    /// No auto-restart (Kimura's decision 4): the user restarts
+    /// Chrome by pressing that button. The discard joins the
+    /// driver thread, bounded by the 15 s close timeout; the
+    /// thread is normally already gone by the time this fires.
+    fn poll_chrome_death(&mut self) {
+        if !self.is_chrome_channel() {
+            self.chrome_dead = false;
+            return;
+        }
+        let Some(chrome) = &self.chrome else {
+            return;
+        };
+        let st = chrome.state();
+        #[cfg(feature = "wayland")]
+        let wayland_gone = chrome
+            .embedded_server()
+            .is_some_and(|s| s.client_gone());
+        #[cfg(not(feature = "wayland"))]
+        let wayland_gone = false;
+        let dead = (!st.running && st.last_error.is_some())
+            || !chrome.thread_alive()
+            || wayland_gone;
+        if !dead {
+            self.chrome_dead = false;
+            return;
+        }
+        let why = st
+            .last_error
+            .clone()
+            .unwrap_or_else(|| "Chrome が終了しました".to_string());
+        log::warn!(
+            "chrome backend died (running={} thread_alive={} wayland_gone={}): {why}",
+            st.running,
+            chrome.thread_alive(),
+            wayland_gone
+        );
+        self.close_chrome();
+        self.chrome_dead = true;
+        self.playing = false;
+        self.loading = false;
+        self.web_loading_rx = None;
+        self.web_volume_rx = None;
+        self.status = format!("Chrome が終了しました。↻ボタンで再起動できます（{why}）");
+    }
+
+    /// Restart Chrome after a detected death (the ↻ button):
+    /// start the current web channel again from scratch. No-op
+    /// when no Chrome channel is current.
+    fn restart_chrome(&mut self) {
+        let Some(w) = self.current_web.clone() else {
+            return;
+        };
+        self.chrome_dead = false;
+        self.start_chrome_channel(&w);
+    }
+
     /// Close the Servo backend (kill servoshell).
     /// Called when leaving a Servo channel, on stop, and on app exit.
     fn close_servo(&mut self) {
@@ -951,7 +1027,11 @@ impl ViewerApp {
     pub(crate) fn stop_playback(&mut self) {
         if self.is_chrome_channel() {
             if let Some(chrome) = &self.chrome {
-                match chrome.pause_video(Duration::from_secs(10)) {
+                // 3 s, not 10 s: this is a blocking eval on the GUI
+                // thread, and pausing is best-effort (a failure only
+                // warns; the video may keep playing). A longer wait
+                // would stall the whole UI for a toggle.
+                match chrome.pause_video(Duration::from_secs(3)) {
                     Ok(v) => log::info!("stop_playback: chrome video paused: {v}"),
                     Err(e) => log::warn!(
                         "stop_playback: chrome pause failed ({e:#}); video may keep playing"
@@ -997,7 +1077,11 @@ impl ViewerApp {
                 if self.is_chrome_channel() && self.chrome.is_some() {
                     let mut resumed = false;
                     if let Some(chrome) = &self.chrome {
-                        match chrome.resume_video(Duration::from_secs(15)) {
+                        // 3 s, not 15 s: same reasoning as
+                        // pause_video above (blocking eval on the GUI
+                        // thread). A resume failure falls back to
+                        // re-opening the channel below.
+                        match chrome.resume_video(Duration::from_secs(3)) {
                             Ok(v) => {
                                 let paused =
                                     v.get("paused").and_then(|x| x.as_bool()).unwrap_or(true);
@@ -2820,10 +2904,18 @@ impl eframe::App for ViewerApp {
         // thread, so the GUI polls them here). Also overlay the
         // Chrome window onto the video tile.
         if self.is_chrome_channel() {
-            if let Some(chrome) = &self.chrome {
-                let st = chrome.state();
-                if let Some(e) = st.last_error {
-                    self.status = format!("Chrome: {e}");
+            // Dead-backend detection (see poll_chrome_death): may
+            // discard the backend and raise `chrome_dead`, turning
+            // the play/stop toggle into a manual restart button.
+            // When it fires, the status line already carries the
+            // restart message; do not overwrite it below.
+            self.poll_chrome_death();
+            if !self.chrome_dead {
+                if let Some(chrome) = &self.chrome {
+                    let st = chrome.state();
+                    if let Some(e) = st.last_error {
+                        self.status = format!("Chrome: {e}");
+                    }
                 }
             }
             self.follow_chrome(ctx);
@@ -3133,15 +3225,24 @@ impl eframe::App for ViewerApp {
                 if ui.button("|◀◀").on_hover_text("前のチャンネル").clicked() {
                     self.play_prev_channel();
                 }
-                let label = if self.loading {
+                // Chrome died: the toggle becomes a manual restart
+                // button (↻). No auto-restart (Kimura's decision 4):
+                // pressing it re-opens the current web channel.
+                let chrome_dead = self.chrome_dead && self.is_chrome_channel();
+                let label = if chrome_dead {
+                    "↻"
+                } else if self.loading {
                     "⏳"
                 } else if self.is_playing() {
                     "■"
                 } else {
                     "▶"
                 };
-                let can_toggle = self.is_playing() || self.last_played.is_some();
-                let toggle_tip = if self.loading {
+                let can_toggle =
+                    chrome_dead || self.is_playing() || self.last_played.is_some();
+                let toggle_tip = if chrome_dead {
+                    "Chrome再起動 — Chrome を起動し直してチャンネルを開き直します"
+                } else if self.loading {
                     "読み込み中… — クリックで停止"
                 } else if self.is_playing() {
                     "停止"
@@ -3153,7 +3254,9 @@ impl eframe::App for ViewerApp {
                     .on_hover_text(toggle_tip)
                     .clicked()
                 {
-                    if self.is_playing() {
+                    if chrome_dead {
+                        self.restart_chrome();
+                    } else if self.is_playing() {
                         self.stop_playback();
                     } else {
                         self.resume_playback();
@@ -3164,7 +3267,9 @@ impl eframe::App for ViewerApp {
                 }
                 // The lock/sync status lives on the playing channel's
                 // button; only the stopped state is shown here.
-                if !self.is_playing() && self.last_played.is_some() {
+                // (Not next to the restart button: the status line
+                // already says Chrome died and how to restart it.)
+                if !chrome_dead && !self.is_playing() && self.last_played.is_some() {
                     ui.label("○ 停止中");
                 }
                 ui.add_space(8.0);
