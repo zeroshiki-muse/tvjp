@@ -13,7 +13,7 @@
 # playback is needed. This binary does not link FFmpeg, so it still
 # starts on a system without FFmpeg (see README.md).
 [workspace]
-members = [".", "player"]
+members = [".", "player", "tools/host-present-probe"]
 
 [package]
 name = "tvjp"
