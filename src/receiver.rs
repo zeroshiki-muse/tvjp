@@ -305,9 +305,16 @@ fn create_fifo(path: &Path) -> Result<()> {
         return Err(std::io::Error::last_os_error())
             .with_context(|| format!("mkfifo {} failed", path.display()));
     }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("cannot chmod {}", path.display()))?;
-    verify_fifo(path, 0o600)
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("cannot chmod {}", path.display()))
+        .and_then(|()| verify_fifo(path, 0o600))
+    {
+        // mkfifo succeeded but the FIFO is not usable as-is: remove
+        // it instead of leaking a wrong-mode/unverified FIFO.
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Verify that `dir` is a directory owned by our euid with mode 0700
@@ -340,7 +347,10 @@ impl Receiver for Rx1segReceiver {
         let dir = self.create_fifo_dir()?;
         let fifo = dir.join("ts.fifo");
         if let Err(e) = create_fifo(&fifo) {
-            let _ = std::fs::remove_dir(&dir);
+            // create_fifo already removes a half-created FIFO; remove
+            // the directory as well (remove_dir alone would fail on a
+            // non-empty dir if a FIFO were left behind).
+            Self::remove_fifo_dir(&dir, &fifo);
             return Err(e);
         }
         let freq = self.config.tuned_freq_hz(channel).round() as u64;

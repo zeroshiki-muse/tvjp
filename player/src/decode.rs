@@ -222,9 +222,17 @@ fn create_tee_fifo(path: &str) -> Result<()> {
         let cpath = std::ffi::CString::new(path).context("FIFO path contains NUL")?;
         let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
         if rc == 0 {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("cannot chmod {path}"))?;
-            return verify_tee_fifo(path);
+            if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("cannot chmod {path}"))
+                .and_then(|()| verify_tee_fifo(path))
+            {
+                // mkfifo succeeded but the FIFO is not usable as-is:
+                // remove it instead of leaking a wrong-mode/unverified
+                // FIFO next to the input.
+                let _ = std::fs::remove_file(path);
+                return Err(e);
+            }
+            return Ok(());
         }
         let e = std::io::Error::last_os_error();
         if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 {
