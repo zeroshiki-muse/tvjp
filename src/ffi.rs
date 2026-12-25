@@ -123,7 +123,7 @@ where
 /// Free a string returned by this library. NULL-safe; passing a
 /// pointer from anywhere else is undefined behaviour.
 #[no_mangle]
-pub extern "C" fn tvjp_free_string(s: *mut c_char) {
+pub unsafe extern "C" fn tvjp_free_string(s: *mut c_char) {
     if !s.is_null() {
         // SAFETY: `s` came from `return_json` / `tvjp_last_error`
         // in this library, so it is a live CString allocation.
@@ -598,7 +598,7 @@ pub extern "C" fn tvjp_play_eval(
 /// expected: `ChromeBackend::close` never panics) is caught
 /// instead of unwinding across the FFI boundary.
 #[no_mangle]
-pub extern "C" fn tvjp_play_stop(session: *mut TvjpSession) {
+pub unsafe extern "C" fn tvjp_play_stop(session: *mut TvjpSession) {
     if session.is_null() {
         return;
     }
@@ -874,7 +874,8 @@ mod tests {
         assert!(!p.is_null());
         // SAFETY: `p` came from a tvjp_* call in this test.
         let text = unsafe { CStr::from_ptr(p).to_str().unwrap().to_string() };
-        tvjp_free_string(p);
+        // SAFETY: `p` came from a tvjp_* call in this test.
+        unsafe { tvjp_free_string(p) };
         serde_json::from_str(&text).expect("result must be JSON")
     }
 
@@ -920,7 +921,8 @@ mod tests {
 
     #[test]
     fn free_string_is_null_safe() {
-        tvjp_free_string(std::ptr::null_mut());
+        // SAFETY: NULL is accepted (null-safe).
+        unsafe { tvjp_free_string(std::ptr::null_mut()) };
     }
 
     #[test]
@@ -942,7 +944,8 @@ mod tests {
         let js = CString::new("1+1").unwrap();
         let v = json_str(tvjp_play_eval(std::ptr::null(), js.as_ptr()));
         assert_eq!(v["ok"], false, "{v}");
-        tvjp_play_stop(std::ptr::null_mut());
+        // SAFETY: NULL is accepted (null-safe).
+        unsafe { tvjp_play_stop(std::ptr::null_mut()) };
     }
 
     #[test]
@@ -1076,7 +1079,8 @@ mod tests {
         // in-flight call; with the Arc handle the session survives
         // until the in-flight call's clone drops.
         let (held, raw) = dummy_session();
-        tvjp_play_stop(raw);
+        // SAFETY: `raw` came from `dummy_session` and has not been stopped.
+        unsafe { tvjp_play_stop(raw) };
         // The test's clone keeps the allocation alive, so a call on
         // the stopped handle still finds a live (closed) session
         // instead of freed memory.
@@ -1114,7 +1118,8 @@ mod tests {
             }));
         }
         barrier.wait();
-        tvjp_play_stop(raw);
+        // SAFETY: `raw` came from `dummy_session` and has not been stopped.
+        unsafe { tvjp_play_stop(raw) };
         for t in threads {
             t.join().expect("state thread panicked");
         }
