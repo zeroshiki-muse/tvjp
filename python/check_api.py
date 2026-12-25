@@ -21,6 +21,7 @@ import json
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -249,6 +250,47 @@ def main():
                   json.dumps(prv, ensure_ascii=False))
             check("prev channel state agrees",
                   session.state().get("channel_id") == start_id)
+
+            # Concurrency + double-stop (2-4): threads hammer
+            # state() while the main thread stops the session.
+            # With the Session RLock, stop() waits for in-flight
+            # calls; later state() calls raise TvjpError("session
+            # is closed") instead of touching a freed handle.
+            # stop() twice (and the context-manager exit after it)
+            # must be a no-op, not a double-free.
+            stop_errors = []
+
+            def hammer_state():
+                try:
+                    for _ in range(20):
+                        try:
+                            session.state()
+                        except TvjpError as e:
+                            if "session is closed" not in str(e):
+                                raise
+                            return
+                        time.sleep(0.05)
+                except Exception as e:  # noqa: BLE001 - collected, asserted below
+                    stop_errors.append(e)
+
+            threads = [threading.Thread(target=hammer_state)
+                       for _ in range(4)]
+            for t in threads:
+                t.start()
+            time.sleep(0.5)
+            session.stop()
+            session.stop()  # double-stop must be a no-op
+            for t in threads:
+                t.join(timeout=60)
+                check("state hammer thread finished", not t.is_alive())
+            check("state hammer no unexpected error", not stop_errors,
+                  str(stop_errors[:1]))
+            try:
+                session.state()
+                check("state after stop rejected", False)
+            except TvjpError as e:
+                check("state after stop rejected",
+                      "session is closed" in str(e), str(e))
 
     print("ALL CHECKS PASSED")
     return 0
