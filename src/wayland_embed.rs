@@ -4733,6 +4733,379 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
         probe_abema_reload_click_run().await;
     }
 
+    /// TVer -> ABEMA switch, then comment-input click (repro attempt).
+    ///
+    /// Kimura's procedure: open TVer, then open ABEMA, then click the
+    /// comment input. The channel-switch path (TVer -> ABEMA) may be
+    /// the trigger — state TVer leaves behind (IME activation, focus,
+    /// pointer state, drive_player CSS expansion, resize/configure)
+    /// could affect ABEMA. The previous probe (probe_abema_reload_click,
+    /// 44f1e14) repeated ABEMA reload -> click 10 times with 0
+    /// anomalies, so this probe adds the TVer step in front of every
+    /// cycle and also watches the switch itself (snapshot right after
+    /// the ABEMA load, then 3 s later).
+    ///
+    /// Same limits as the reload-click probe: logged out, so ABEMA has
+    /// no real comment input (synthetic input in the sidebar); no
+    /// fcitx5 in the nested environment; the click is a WebDriver
+    /// action-chain click, not a real pointer click through tvjp's
+    /// Wayland server. This tests the page/browser-level switch path,
+    /// not the tvjp app state or the real pointer path.
+    /// Run:
+    ///   cargo test --release --features wayland probe_abema_tver_switch_click -- \
+    ///     --ignored --nocapture --test-threads=1
+    const TVER_SWITCH_URL: &str = "https://tver.jp/live/ntv";
+    const TVER_SWITCH_ABEMA_URL: &str = "https://abema.tv/now-on-air/abema-news";
+
+    const TVER_SWITCH_SNAP_JS: &str = r#"return (() => {
+  const v = document.querySelector('video');
+  const panel = document.querySelector('.com-tv-FeedSidePanel');
+  const cont = document.querySelector('.com-tv-FeedSidePanel__contents');
+  return JSON.stringify({
+    url: location.href,
+    title: document.title.slice(0, 60),
+    ready: document.readyState,
+    video: !!v,
+    videoPaused: v ? v.paused : null,
+    active: document.activeElement ? (document.activeElement.tagName + '#' + (document.activeElement.id || '')) : 'none',
+    iw: window.innerWidth, ih: window.innerHeight,
+    sidebar: !!panel,
+    feedKids: cont ? cont.childElementCount : -1
+  });
+})()"#;
+
+    async fn probe_abema_tver_switch_click_run() {
+        // The probe JS returns JSON.stringify(...) (a JSON string),
+        // so unwrap one level before reading fields.
+        fn inner(v: &serde_json::Value) -> serde_json::Value {
+            v.as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| v.clone())
+        }
+        async fn wait_for_video(driver: &thirtyfour::WebDriver, secs: u64) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            loop {
+                let v = probe_eval(driver, "return (document.readyState === 'complete' && !!document.querySelector('video')) ? 'yes' : 'no';").await;
+                if v.as_str() == Some("yes") {
+                    return true;
+                }
+                if Instant::now() > deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+        async fn dismiss_later(driver: &thirtyfour::WebDriver) -> serde_json::Value {
+            probe_eval(driver, "return (() => { const b = Array.from(document.querySelectorAll('button')).find(b => (b.textContent||'').trim() === 'あとで' && b.getBoundingClientRect().width > 0); if (b) { b.click(); return 'clicked-later'; } return 'no-later-button'; })();").await
+        }
+        let server = EmbeddedServer::start().expect("start embedded server");
+        server.set_size(1280, 720);
+        let dir = std::env::temp_dir()
+            .join(format!("tvjp-wl-probe-tver-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("probe dir");
+        let chromedriver = crate::chrome::chromedriver_binary().expect("chromedriver not found");
+        let chrome_bin = crate::chrome::chrome_binary().expect("chrome not found");
+        let port = probe_free_port();
+        let cd_err = std::fs::File::create(dir.join("chromedriver.log")).expect("cd log");
+        let mut child = std::process::Command::new(&chromedriver)
+            .arg(format!("--port={port}"))
+            .env("WAYLAND_DISPLAY", server.socket_name())
+            .env("XDG_RUNTIME_DIR", EmbeddedServer::runtime_dir())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(cd_err))
+            .spawn()
+            .expect("spawn chromedriver");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+                break;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("chromedriver did not listen in 15 s");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let profile = dir.join("profile");
+        let url = std::env::var("TVJP_PROBE_TVER_URL")
+            .unwrap_or_else(|_| TVER_SWITCH_URL.to_string());
+        let mut caps = thirtyfour::DesiredCapabilities::chrome();
+        {
+            use thirtyfour::common::capabilities::chromium::ChromiumLikeCapabilities;
+            caps.set_binary(&chrome_bin).expect("set_binary");
+            caps.add_arg(&format!("--user-data-dir={}", profile.display())).expect("arg");
+            caps.add_arg(&format!("--app={url}")).expect("arg");
+            caps.add_arg("--ozone-platform=wayland").expect("arg");
+            caps.add_arg("--window-size=1280,720").expect("arg");
+            caps.add_arg("--no-first-run").expect("arg");
+            caps.add_arg("--password-store=basic").expect("arg");
+            caps.add_arg("--disable-blink-features=AutomationControlled").expect("arg");
+            caps.add_exclude_switch("enable-automation").expect("arg");
+        }
+        let driver = tokio::time::timeout(
+            Duration::from_secs(60),
+            thirtyfour::WebDriver::new(&format!("http://127.0.0.1:{port}"), caps),
+        )
+        .await
+        .expect("webdriver new timeout")
+        .expect("webdriver new failed");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !server.toplevel_mapped() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        eprintln!("PROBE [tver-switch] toplevel_mapped={}", server.toplevel_mapped());
+        const CYCLES: u32 = 10;
+        let mut anomalous_cycles = 0u32;
+        let mut hover_fail_cycles = 0u32;
+        let mut tot_remounts = 0u32;
+        let mut tot_hidden = 0u32;
+        let mut tot_focus_lost = 0u32;
+        let mut tot_rect = 0u32;
+        let mut tot_vp = 0u32;
+        let mut switch_settle_changes = 0u32;
+        for cycle in 1..=CYCLES {
+            if cycle > 1 {
+                eprintln!("PROBE [tver-switch] cycle {cycle}: opening TVer {url}");
+                if let Err(e) = driver.goto(url.as_str()).await {
+                    eprintln!("PROBE [tver-switch] cycle {cycle}: goto TVer failed: {e:#}");
+                    continue;
+                }
+            }
+            // Step 1: TVer open (wait up to 45 s for a video element,
+            // proceed regardless — the point is that TVer was open).
+            let tver_video = wait_for_video(&driver, 45).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let tver_snap = inner(&probe_eval(&driver, TVER_SWITCH_SNAP_JS).await);
+            eprintln!("PROBE [tver-switch] cycle {cycle}: tver video={tver_video} snap={tver_snap}");
+            // Step 2: switch to ABEMA.
+            eprintln!("PROBE [tver-switch] cycle {cycle}: switching to ABEMA {TVER_SWITCH_ABEMA_URL}");
+            if let Err(e) = driver.goto(TVER_SWITCH_ABEMA_URL).await {
+                eprintln!("PROBE [tver-switch] cycle {cycle}: goto ABEMA failed: {e:#}");
+                continue;
+            }
+            let loaded = wait_for_video(&driver, 120).await;
+            eprintln!("PROBE [tver-switch] cycle {cycle}: ABEMA loaded (video present)={loaded}");
+            if !loaded {
+                continue;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let dismiss = dismiss_later(&driver).await;
+            // Switch-settle observation: snapshot right after the
+            // switch, then 3 s later — did the switch itself move
+            // the sidebar / viewport?
+            let snap1 = inner(&probe_eval(&driver, TVER_SWITCH_SNAP_JS).await);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let snap2 = inner(&probe_eval(&driver, TVER_SWITCH_SNAP_JS).await);
+            let settled_same = snap1 == snap2;
+            if !settled_same {
+                switch_settle_changes += 1;
+            }
+            eprintln!("PROBE [tver-switch] cycle {cycle}: dismiss-later={dismiss:?} switch-settle same={settled_same} snap1={snap1} snap2={snap2}");
+            // Step 3: comment-input click (same as reload-click probe).
+            let setup = inner(&probe_eval(&driver, ABEMA_RELOAD_CLICK_SETUP_JS).await);
+            eprintln!("PROBE [tver-switch] cycle {cycle}: setup={setup}");
+            let rect = setup.get("inputRect");
+            let (cx, cy) = match rect {
+                Some(r) => (
+                    r.get("x").and_then(|v| v.as_i64()).unwrap_or(0)
+                        + r.get("w").and_then(|v| v.as_i64()).unwrap_or(0) / 2,
+                    r.get("y").and_then(|v| v.as_i64()).unwrap_or(0)
+                        + r.get("h").and_then(|v| v.as_i64()).unwrap_or(0) / 2,
+                ),
+                None => {
+                    eprintln!("PROBE [tver-switch] cycle {cycle}: no input rect, skipping");
+                    continue;
+                }
+            };
+            if cx < 0 || cy < 0 || cx >= 1280 || cy >= 720 {
+                eprintln!("PROBE [tver-switch] cycle {cycle}: input centre ({cx},{cy}) outside viewport, skipping");
+                continue;
+            }
+            let click = tokio::time::timeout(
+                Duration::from_secs(10),
+                driver.action_chain().move_to(cx, cy).click().perform(),
+            )
+            .await;
+            eprintln!("PROBE [tver-switch] cycle {cycle}: clicked input at ({cx},{cy}) -> {click:?}");
+            // Step 4: observe for ~8 s at 250 ms right after the click.
+            let mut c_remounts = 0u32;
+            let mut c_hidden = 0u32;
+            let mut c_focus = 0u32;
+            let mut c_rect = 0u32;
+            let mut c_vp = 0u32;
+            for s in 0..32 {
+                let snap = inner(&probe_eval(&driver, ABEMA_RELOAD_CLICK_OBS_JS).await);
+                let ev_empty = snap
+                    .get("ev")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.is_empty())
+                    .unwrap_or(true);
+                if !ev_empty {
+                    eprintln!("PROBE [tver-switch] cycle {cycle} sample {s}: {snap}");
+                }
+                c_remounts = snap.get("remounts").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                c_hidden = snap.get("hidden").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                c_focus = snap.get("focusLost").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                c_rect = snap.get("rectChanges").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                c_vp = snap.get("vpChanges").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            // Hover check: move the mouse over a feed item and see
+            // whether :hover still applies afterwards.
+            let hov_target = inner(&probe_eval(&driver, ABEMA_RELOAD_CLICK_HOVER_JS).await);
+            let mut hover_ok = false;
+            if let (Some(hx), Some(hy)) = (
+                hov_target.get("x").and_then(|v| v.as_i64()),
+                hov_target.get("y").and_then(|v| v.as_i64()),
+            ) {
+                let mv = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    driver.action_chain().move_to(hx, hy).perform(),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let hov_check = inner(&probe_eval(&driver, ABEMA_RELOAD_CLICK_HOVER_CHECK_JS).await);
+                hover_ok = hov_check
+                    .get("targetIsHovered")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                eprintln!("PROBE [tver-switch] cycle {cycle}: hover target={hov_target} move={mv:?} check={hov_check}");
+            } else {
+                eprintln!("PROBE [tver-switch] cycle {cycle}: no hover target: {hov_target}");
+            }
+            if !hover_ok {
+                hover_fail_cycles += 1;
+            }
+            let anomalous = c_remounts > 0 || c_hidden > 0 || c_focus > 0 || c_rect > 0 || c_vp > 0 || !hover_ok || !settled_same;
+            if anomalous {
+                anomalous_cycles += 1;
+            }
+            tot_remounts += c_remounts;
+            tot_hidden += c_hidden;
+            tot_focus_lost += c_focus;
+            tot_rect += c_rect;
+            tot_vp += c_vp;
+            eprintln!("PROBE [tver-switch] cycle {cycle}: SUMMARY remounts={c_remounts} hidden={c_hidden} focusLost={c_focus} rectChanges={c_rect} vpChanges={c_vp} hoverOk={hover_ok} switchSettleSame={settled_same} anomalous={anomalous}");
+        }
+        let _ = driver.quit().await;
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("PROBE [tver-switch] done: {CYCLES} cycles, anomalous={anomalous_cycles}, hoverFail={hover_fail_cycles}, switchSettleChanges={switch_settle_changes}, totals remounts={tot_remounts} hidden={tot_hidden} focusLost={tot_focus_lost} rectChanges={tot_rect} vpChanges={tot_vp}");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn probe_abema_tver_switch_click() {
+        probe_abema_tver_switch_click_run().await;
+    }
+
+    /// One-off inspection: why does https://tver.jp/live/ntv show no
+    /// <video> element? Dumps iframes, visible buttons, play-like
+    /// controls and video counts (including inside same-origin
+    /// iframes). Used to decide whether the TVer leg of
+    /// probe_abema_tver_switch_click can be made to actually play.
+    /// Run:
+    ///   cargo test --release --features wayland probe_tver_page_inspect -- \
+    ///     --ignored --nocapture --test-threads=1
+    const TVER_INSPECT_JS: &str = r#"return (() => {
+  const btns = Array.from(document.querySelectorAll('button')).filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; }).slice(0, 40).map(b => (b.textContent || '').trim().slice(0, 40));
+  const frames = Array.from(document.querySelectorAll('iframe')).map(f => ({src: (f.src || '').slice(0, 120), w: Math.round(f.getBoundingClientRect().width), h: Math.round(f.getBoundingClientRect().height)}));
+  const iframeVideos = [];
+  for (const f of document.querySelectorAll('iframe')) {
+    try { const d = f.contentDocument; if (d) iframeVideos.push(d.querySelectorAll('video').length); else iframeVideos.push('no-doc'); } catch (e) { iframeVideos.push('x-origin'); }
+  }
+  const playLike = Array.from(document.querySelectorAll('[aria-label], button, a')).filter(e => /再生|視聴|ライブで見る|今すぐ見る/.test((e.getAttribute('aria-label') || '') + (e.textContent || ''))).slice(0, 10).map(e => e.tagName + '.' + (typeof e.className === 'string' ? e.className : '').slice(0, 50) + ' :: ' + (e.textContent || '').trim().slice(0, 30));
+  return JSON.stringify({url: location.href, title: document.title.slice(0, 80), videos: document.querySelectorAll('video').length, frames, iframeVideos, btns, playLike});
+})()"#;
+
+    async fn probe_tver_page_inspect_run() {
+        let server = EmbeddedServer::start().expect("start embedded server");
+        server.set_size(1280, 720);
+        let dir = std::env::temp_dir()
+            .join(format!("tvjp-wl-probe-tver-inspect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("probe dir");
+        let chromedriver = crate::chrome::chromedriver_binary().expect("chromedriver not found");
+        let chrome_bin = crate::chrome::chrome_binary().expect("chrome not found");
+        let port = probe_free_port();
+        let cd_err = std::fs::File::create(dir.join("chromedriver.log")).expect("cd log");
+        let mut child = std::process::Command::new(&chromedriver)
+            .arg(format!("--port={port}"))
+            .env("WAYLAND_DISPLAY", server.socket_name())
+            .env("XDG_RUNTIME_DIR", EmbeddedServer::runtime_dir())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(cd_err))
+            .spawn()
+            .expect("spawn chromedriver");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+                break;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("chromedriver did not listen in 15 s");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let profile = dir.join("profile");
+        let url = std::env::var("TVJP_PROBE_TVER_URL")
+            .unwrap_or_else(|_| "https://tver.jp/live/ntv".to_string());
+        let mut caps = thirtyfour::DesiredCapabilities::chrome();
+        {
+            use thirtyfour::common::capabilities::chromium::ChromiumLikeCapabilities;
+            caps.set_binary(&chrome_bin).expect("set_binary");
+            caps.add_arg(&format!("--user-data-dir={}", profile.display())).expect("arg");
+            caps.add_arg(&format!("--app={url}")).expect("arg");
+            caps.add_arg("--ozone-platform=wayland").expect("arg");
+            caps.add_arg("--window-size=1280,720").expect("arg");
+            caps.add_arg("--no-first-run").expect("arg");
+            caps.add_arg("--password-store=basic").expect("arg");
+            caps.add_arg("--disable-blink-features=AutomationControlled").expect("arg");
+            caps.add_exclude_switch("enable-automation").expect("arg");
+        }
+        let driver = tokio::time::timeout(
+            Duration::from_secs(60),
+            thirtyfour::WebDriver::new(&format!("http://127.0.0.1:{port}"), caps),
+        )
+        .await
+        .expect("webdriver new timeout")
+        .expect("webdriver new failed");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !server.toplevel_mapped() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        eprintln!("PROBE [tver-inspect] toplevel_mapped={}", server.toplevel_mapped());
+        // Wait for the page to settle, then dump the player state twice
+        // (10 s apart) to see whether a video element appears late.
+        for round in 1..=2 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let v = probe_eval(&driver, TVER_INSPECT_JS).await;
+            let parsed: serde_json::Value = v
+                .as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(v.clone());
+            eprintln!("PROBE [tver-inspect] round {round}: {parsed}");
+        }
+        let _ = driver.quit().await;
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("PROBE [tver-inspect] done");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn probe_tver_page_inspect() {
+        probe_tver_page_inspect_run().await;
+    }
+
+
+
 
     /// What keymap does the server actually send, and what keysym
     /// does xkbcommon give for the keycodes we send? (Prints the
