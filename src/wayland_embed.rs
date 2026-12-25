@@ -4068,6 +4068,356 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
         probe_input_run().await;
     }
 
+    /// ABEMA sidebar probe (observational, live site): does the
+    /// comment sidebar on ABEMA's watch page disappear/reappear
+    /// at a FIXED Chrome width, and where is the responsive
+    /// breakpoint? The sidebar toggling Kimura reported could be
+    /// a tvjp resize flap (ruled out: the full-app repro shows a
+    /// single set_size/configure), an ABEMA-side loop at fixed
+    /// width, or a remote-display artifact. This probe tests the
+    /// fixed-width behaviour directly: it opens ABEMA NEWS at
+    /// 1280x720, dumps the layout, polls the sidebar's presence
+    /// and rect for 60 s, then resizes to 1024x640, 800x600 and
+    /// 640x480 to find the breakpoint. It only fails the suite
+    /// when the page never loads; sidebar toggling is reported,
+    /// not asserted (live site, timing-dependent).
+    /// Run:
+    ///   cargo test --release --features wayland probe_abema_sidebar -- \
+    ///     --ignored --nocapture --test-threads=1
+    const ABEMA_LAYOUT_JS: &str = r#"return (() => {
+  const iw = window.innerWidth, ih = window.innerHeight;
+  const de = document.documentElement;
+  const out = {iw, ih, cw: de.clientWidth, vbar: iw > de.clientWidth, scrollW: de.scrollWidth};
+  const vs = Array.from(document.querySelectorAll('video')).map(v => { const r = v.getBoundingClientRect(); return {w: Math.round(r.width), h: Math.round(r.height), x: Math.round(r.x), y: Math.round(r.y)}; }).sort((a,b) => (b.w*b.h) - (a.w*a.h));
+  out.video = vs[0] || null;
+  const cands = [];
+  for (const el of document.querySelectorAll('body *')) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 120 || r.height < 200) continue;
+    if (r.x < iw * 0.55) continue;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+    cands.push({tag: el.tagName, cls: (typeof el.className === 'string' ? el.className : '').slice(0, 60), x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height), hasComment: (el.textContent || '').includes('コメント')});
+    if (cands.length >= 10) break;
+  }
+  out.cands = cands;
+  const cont = document.querySelector('.com-tv-FeedSidePanel__contents');
+  out.feed = cont ? {kids: cont.childElementCount, scrollH: cont.scrollHeight, text: (cont.textContent || '').slice(0, 100)} : null;
+  return JSON.stringify(out);
+})()"#;
+
+    const ABEMA_SIDEBAR_SIG_JS: &str = r#"return (() => {
+  const iw = window.innerWidth;
+  const de = document.documentElement;
+  const el = document.querySelector('.com-tv-FeedSidePanel') || document.querySelector('.c-tv-NowOnAirContainer__side-panel');
+  const cont = document.querySelector('.com-tv-FeedSidePanel__contents');
+  const base = {iw, cw: de.clientWidth, vbar: iw > de.clientWidth};
+  if (!el) return JSON.stringify(Object.assign(base, {sidebar: null}));
+  const r = el.getBoundingClientRect();
+  const cs = getComputedStyle(el);
+  return JSON.stringify(Object.assign(base, {sidebar: {x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height), disp: cs.display, vis: cs.visibility}, feed: cont ? {kids: cont.childElementCount, scrollH: cont.scrollHeight} : null}));
+})()"#;
+
+    async fn probe_abema_sidebar_run() {
+        let server = EmbeddedServer::start().expect("start embedded server");
+        server.set_size(1280, 720);
+        let dir = std::env::temp_dir()
+            .join(format!("tvjp-wl-probe-abema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("probe dir");
+        let chromedriver = crate::chrome::chromedriver_binary().expect("chromedriver not found");
+        let chrome_bin = crate::chrome::chrome_binary().expect("chrome not found");
+        let port = probe_free_port();
+        let cd_err = std::fs::File::create(dir.join("chromedriver.log")).expect("cd log");
+        let mut child = std::process::Command::new(&chromedriver)
+            .arg(format!("--port={port}"))
+            .env("WAYLAND_DISPLAY", server.socket_name())
+            .env("XDG_RUNTIME_DIR", EmbeddedServer::runtime_dir())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(cd_err))
+            .spawn()
+            .expect("spawn chromedriver");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+                break;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("chromedriver did not listen in 15 s");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let profile = dir.join("profile");
+        let url = "https://abema.tv/now-on-air/abema-news";
+        let mut caps = thirtyfour::DesiredCapabilities::chrome();
+        {
+            use thirtyfour::common::capabilities::chromium::ChromiumLikeCapabilities;
+            caps.set_binary(&chrome_bin).expect("set_binary");
+            caps.add_arg(&format!("--user-data-dir={}", profile.display())).expect("arg");
+            caps.add_arg(&format!("--app={url}")).expect("arg");
+            caps.add_arg("--ozone-platform=wayland").expect("arg");
+            caps.add_arg("--window-size=1280,720").expect("arg");
+            caps.add_arg("--no-first-run").expect("arg");
+            caps.add_arg("--password-store=basic").expect("arg");
+            caps.add_arg("--disable-blink-features=AutomationControlled").expect("arg");
+            caps.add_exclude_switch("enable-automation").expect("arg");
+        }
+        let driver = tokio::time::timeout(
+            Duration::from_secs(60),
+            thirtyfour::WebDriver::new(&format!("http://127.0.0.1:{port}"), caps),
+        )
+        .await
+        .expect("webdriver new timeout")
+        .expect("webdriver new failed");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !server.toplevel_mapped() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        eprintln!("PROBE [abema] toplevel_mapped={}", server.toplevel_mapped());
+        // Wait for the page to render: a <video> plus the document
+        // complete, up to 120 s (ABEMA is heavy; the machine may be
+        // busy with a concurrent build).
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut loaded = false;
+        while Instant::now() < deadline {
+            let v = probe_eval(&driver, "return (document.readyState === 'complete' && !!document.querySelector('video')) ? 'yes' : 'no';").await;
+            if v.as_str() == Some("yes") {
+                loaded = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        eprintln!("PROBE [abema] page loaded (video present)={loaded}");
+        assert!(loaded, "ABEMA page never rendered a video");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        // Dismiss ABEMA's welcome modal ("あとで") if it is showing,
+        // so it does not cover the layout (mirrors drive_player).
+        let _ = probe_eval(&driver, "return (() => { const b = Array.from(document.querySelectorAll('button')).find(b => (b.textContent||'').trim() === 'あとで' && b.getBoundingClientRect().width > 0); if (b) { b.click(); return 'clicked-later'; } return 'no-later-button'; })();").await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        eprintln!("PROBE [abema] layout dump at 1280x720:");
+        eprintln!("PROBE [abema] {}", probe_eval(&driver, ABEMA_LAYOUT_JS).await.as_str().unwrap_or(""));
+        // Poll the sidebar signature for 60 s at fixed size.
+        let mut last_sig = String::new();
+        let mut changes = 0u32;
+        for i in 0..20 {
+            let sig = probe_eval(&driver, ABEMA_SIDEBAR_SIG_JS).await;
+            let s = sig.as_str().unwrap_or("").to_string();
+            if i > 0 && s != last_sig {
+                changes += 1;
+                eprintln!("PROBE [abema] poll {i}: CHANGED {s}");
+            }
+            last_sig = s;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        eprintln!("PROBE [abema] 1280x720: 60 s poll done, signature changes={changes}, last={last_sig}");
+        // Resize to find the breakpoint: 1024, 800, 640.
+        for (w, h) in [(1024u32, 640u32), (800, 600), (640, 480)] {
+            server.set_size(w, h);
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            eprintln!("PROBE [abema] layout dump at {w}x{h}:");
+            eprintln!("PROBE [abema] {}", probe_eval(&driver, ABEMA_LAYOUT_JS).await.as_str().unwrap_or(""));
+            let sig = probe_eval(&driver, ABEMA_SIDEBAR_SIG_JS).await;
+            eprintln!("PROBE [abema] sidebar sig at {w}x{h}: {}", sig.as_str().unwrap_or(""));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let _ = driver.quit().await;
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("PROBE [abema] done: 1280x720 signature changes={changes}");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn probe_abema_sidebar() {
+        probe_abema_sidebar_run().await;
+    }
+
+    /// Heavy-DOM cost of CARET_RECT_JS (observational): the app
+    /// polls this script every ~500 ms while a text input is
+    /// active (100 ms while composing), and each eval does one
+    /// getComputedStyle + getBoundingClientRect on the active
+    /// element — which forces a style recalc + layout when the
+    /// document is dirty. On the light input_probe.html page the
+    /// JS self-time is 0.037 ms, but ABEMA's live comment feed
+    /// mutates the DOM constantly, so the same eval can be much
+    /// more expensive there — and the cost depends on when the
+    /// poll tick lands, which would explain the intermittent
+    /// instability Kimura reports (stable again on a later try).
+    /// This probe measures, in one run, the round-trip time and
+    /// JS self-time of CARET_RECT_JS on (1) the light probe page,
+    /// (2) the live ABEMA page with its comment input focused,
+    /// (3) ABEMA right after a burst of DOM appends (worst case:
+    /// the poll landing on a dirty document). Printed, not
+    /// asserted: the numbers are the measurement.
+    /// Run:
+    ///   cargo test --release --features wayland probe_ime_eval_cost_heavy -- \
+    ///     --ignored --nocapture --test-threads=1
+    const ABEMA_FOCUS_INPUT_JS: &str = r#"return (() => {
+  let el = document.querySelector('.com-tv-FeedSidePanel textarea, .com-tv-FeedSidePanel input[type="text"], .com-tv-FeedSidePanel input:not([type])');
+  if (!el) {
+    const vis = Array.from(document.querySelectorAll('textarea, input[type="text"], input:not([type])')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+    el = vis[0] || null;
+  }
+  let synthetic = false;
+  if (!el) {
+    el = document.createElement('input');
+    el.type = 'text'; el.value = 'テスト';
+    const host = document.querySelector('.com-tv-FeedSidePanel') || document.body;
+    host.appendChild(el);
+    synthetic = true;
+  }
+  el.focus();
+  return JSON.stringify({synthetic: synthetic, tag: el.tagName, nodes: document.querySelectorAll('*').length, active: document.activeElement === el});
+})()"#;
+
+    const ABEMA_DIRTY_BURST_JS: &str = r#"return (() => { const host = document.querySelector('.com-tv-FeedSidePanel__contents') || document.body; for (let i = 0; i < 20; i++) { const d = document.createElement('div'); d.textContent = 'コメント ' + i + ' テストテストテストテストテスト'; d.style.cssText = 'padding:4px;border-bottom:1px solid #ccc;'; host.appendChild(d); } return host.childElementCount; })()"#;
+
+    const IME_SELF_TIME_JS: &str = r#"return (() => { const st = window.__tvjpIme; if (!st) return -1; const el = document.activeElement; if (!el || typeof el.selectionStart !== 'number') return -2; const t0 = performance.now(); for (let i = 0; i < 200; i++) { st.measure(el); st.measureUpTo(el, 0); st.measureUpTo(el, el.selectionStart); } return (performance.now() - t0) / 200; })()"#;
+
+    async fn probe_ime_eval_cost_heavy_run() {
+        let eval_stats = |dts: &[std::time::Duration]| -> (f64, f64, f64, f64) {
+            let mut ms: Vec<f64> = dts.iter().map(|d| d.as_secs_f64() * 1000.0).collect();
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let n = ms.len();
+            let mean = ms.iter().sum::<f64>() / n as f64;
+            (mean, ms[n / 2], ms[(n * 95 / 100).min(n - 1)], ms[n - 1])
+        };
+        let server = EmbeddedServer::start().expect("start embedded server");
+        server.set_size(1280, 720);
+        let dir = std::env::temp_dir()
+            .join(format!("tvjp-wl-probe-evalcost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("probe dir");
+        let chromedriver = crate::chrome::chromedriver_binary().expect("chromedriver not found");
+        let chrome_bin = crate::chrome::chrome_binary().expect("chrome not found");
+        let port = probe_free_port();
+        let cd_err = std::fs::File::create(dir.join("chromedriver.log")).expect("cd log");
+        let mut child = std::process::Command::new(&chromedriver)
+            .arg(format!("--port={port}"))
+            .env("WAYLAND_DISPLAY", server.socket_name())
+            .env("XDG_RUNTIME_DIR", EmbeddedServer::runtime_dir())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(cd_err))
+            .spawn()
+            .expect("spawn chromedriver");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+                break;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("chromedriver did not listen in 15 s");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let page = dir.join("input_probe.html");
+        std::fs::write(&page, include_str!("../tests/input_probe.html"))
+            .expect("write probe page");
+        let page_url = format!("file://{}", page.display());
+        let profile = dir.join("profile");
+        let mut caps = thirtyfour::DesiredCapabilities::chrome();
+        {
+            use thirtyfour::common::capabilities::chromium::ChromiumLikeCapabilities;
+            caps.set_binary(&chrome_bin).expect("set_binary");
+            caps.add_arg(&format!("--user-data-dir={}", profile.display())).expect("arg");
+            caps.add_arg(&format!("--app={page_url}")).expect("arg");
+            caps.add_arg("--ozone-platform=wayland").expect("arg");
+            caps.add_arg("--window-size=1280,720").expect("arg");
+            caps.add_arg("--no-first-run").expect("arg");
+            caps.add_arg("--password-store=basic").expect("arg");
+            caps.add_arg("--disable-blink-features=AutomationControlled").expect("arg");
+            caps.add_exclude_switch("enable-automation").expect("arg");
+        }
+        let driver = tokio::time::timeout(
+            Duration::from_secs(60),
+            thirtyfour::WebDriver::new(&format!("http://127.0.0.1:{port}"), caps),
+        )
+        .await
+        .expect("webdriver new timeout")
+        .expect("webdriver new failed");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !server.toplevel_mapped() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        // Phase 1 (light control): input_probe.html, input #t focused.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        probe_eval(&driver, "const el=document.getElementById('t'); el.value='漢字'; el.selectionStart=2; el.selectionEnd=2; el.focus(); return true;").await;
+        let mut dts = Vec::new();
+        for _ in 0..30 {
+            let t0 = std::time::Instant::now();
+            let _ = probe_eval(&driver, "return 1;").await;
+            dts.push(t0.elapsed());
+        }
+        let (b_mean, b_p50, b_p95, b_max) = eval_stats(&dts);
+        let mut dts = Vec::new();
+        for _ in 0..30 {
+            let t0 = std::time::Instant::now();
+            let _ = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+            dts.push(t0.elapsed());
+        }
+        let (l_mean, l_p50, l_p95, l_max) = eval_stats(&dts);
+        let l_self = probe_eval(&driver, IME_SELF_TIME_JS).await;
+        let l_nodes = probe_eval(&driver, "return document.querySelectorAll('*').length;").await;
+        eprintln!("PROBE [evalcost] light input_probe.html nodes={l_nodes:?} baseline return-1: mean={b_mean:.2}ms p50={b_p50:.2}ms p95={b_p95:.2}ms max={b_max:.2}ms (n=30)");
+        eprintln!("PROBE [evalcost] light CARET_RECT_JS idle: mean={l_mean:.2}ms p50={l_p50:.2}ms p95={l_p95:.2}ms max={l_max:.2}ms (n=30) self={l_self:?}ms");
+        // Phase 2 (heavy, live): ABEMA NEWS, comment input focused.
+        driver.goto("https://abema.tv/now-on-air/abema-news").await.expect("goto abema");
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut loaded = false;
+        while Instant::now() < deadline {
+            let v = probe_eval(&driver, "return (document.readyState === 'complete' && !!document.querySelector('video')) ? 'yes' : 'no';").await;
+            if v.as_str() == Some("yes") {
+                loaded = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        eprintln!("PROBE [evalcost] ABEMA page loaded (video present)={loaded}");
+        assert!(loaded, "ABEMA page never rendered a video");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let _ = probe_eval(&driver, "return (() => { const b = Array.from(document.querySelectorAll('button')).find(b => (b.textContent||'').trim() === 'あとで' && b.getBoundingClientRect().width > 0); if (b) { b.click(); return 'clicked-later'; } return 'no-later-button'; })();").await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let focus = probe_eval(&driver, ABEMA_FOCUS_INPUT_JS).await;
+        eprintln!("PROBE [evalcost] ABEMA focus input: {focus:?}");
+        let mut dts = Vec::new();
+        for _ in 0..30 {
+            let t0 = std::time::Instant::now();
+            let _ = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+            dts.push(t0.elapsed());
+        }
+        let (h_mean, h_p50, h_p95, h_max) = eval_stats(&dts);
+        let h_self = probe_eval(&driver, IME_SELF_TIME_JS).await;
+        eprintln!("PROBE [evalcost] ABEMA CARET_RECT_JS idle (live page): mean={h_mean:.2}ms p50={h_p50:.2}ms p95={h_p95:.2}ms max={h_max:.2}ms (n=30) self={h_self:?}ms");
+        // Phase 3 (worst case): a burst of DOM appends right
+        // before each eval, so the eval lands on a dirty document.
+        let mut dts = Vec::new();
+        for _ in 0..10 {
+            let _ = probe_eval(&driver, ABEMA_DIRTY_BURST_JS).await;
+            let t0 = std::time::Instant::now();
+            let _ = probe_eval(&driver, crate::chrome::CARET_RECT_JS).await;
+            dts.push(t0.elapsed());
+        }
+        let (d_mean, d_p50, d_p95, d_max) = eval_stats(&dts);
+        let d_self = probe_eval(&driver, IME_SELF_TIME_JS).await;
+        eprintln!("PROBE [evalcost] ABEMA CARET_RECT_JS after DOM burst: mean={d_mean:.2}ms p50={d_p50:.2}ms p95={d_p95:.2}ms max={d_max:.2}ms (n=10) self={d_self:?}ms");
+        let _ = driver.quit().await;
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("PROBE [evalcost] done");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn probe_ime_eval_cost_heavy() {
+        probe_ime_eval_cost_heavy_run().await;
+    }
+
     /// What keymap does the server actually send, and what keysym
     /// does xkbcommon give for the keycodes we send? (Prints the
     /// keymap excerpt + keysyms for 38/46/48/56.)
