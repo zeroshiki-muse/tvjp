@@ -475,6 +475,59 @@ Rチャンネル TV の注意: `div.chakra-skeleton > img` の alt 属性は
 を閉じる)。`stop_playback` はユーザー操作の停止専用で、切替経路からは
 呼ばない。
 
+## Chrome 異常終了時の再起動 (3-3、2026-12-26)
+
+Chrome (chromedriver / Chrome プロセス / ドライバスレッド) が異常終了
+しても、従来はステータス行にエラーを出すだけで復旧手段がなかった
+(チャンネルを離れて戻るか、アプリ再起動しかない)。自動再起動はしない
+(Kimura の決定4、2026-12-25)。代わりに、死亡を検出したら再生ボタン
+(■/▶ トグル) が Chrome 再起動ボタンに切り替わり、ユーザーが押すと
+現在の Web チャンネルを開き直す。
+
+- 検出 (ドライバスレッド側、`src/chrome.rs` の `run_driver`):
+  約 500 ms 間隔 (`CHROME_HEALTH_CHECK_INTERVAL`) で chromedriver への
+  TCP 接続と、セッションがある間の Chrome プロセスの生存 (chromedriver
+  の子孫プロセスがいるか) を確認する。誤検出による不要な再起動を避ける
+  ため、**連続 3 回の失敗 (`CHROME_HEALTH_CHECK_MAX_FAILURES = 3`、約
+  1.5 秒) で死亡確定**とし、1 回の失敗では何もしない。死亡確定時は
+  セッションを破棄し (quit を待たない。ドライバが死んでいるため quit は
+  失敗するかハングする。終了はその後のプロセスグループ kill が行う)、
+  `running = false` + `last_error` を設定してドライバスレッドを終える。
+  ナビゲーション実行中 (最大 45 秒) はループが塞がるため、チェックは
+  その分だけ遅れる。
+- 検出 (GUI 側、`src/app.rs` の `poll_chrome_death`、毎フレーム):
+  `state().running == false && last_error.is_some()`、ドライバスレッド
+  の死亡 (`ChromeBackend::thread_alive()`)、または embedded Wayland
+  サーバーからの Chrome の切断 (`EmbeddedServer::client_gone()`:
+  一度でもクライアントが接続した後に 0 人になった場合) のいずれかで
+  死亡とみなす。検出したらバックエンドを破棄し (`close_chrome` 相当)、
+  `chrome_dead` を立てる。ステータス行には「Chrome が終了しました。
+  ↻ボタンで再起動できます(理由)」と出す。
+- 再起動ボタン: ステータスバーの ■/▶ トグルが「↻」に変わる (ホバー
+  表示「Chrome再起動 — Chrome を起動し直してチャンネルを開き直しま
+  す」)。押すと `restart_chrome` が現在の Web チャンネルで
+  `start_chrome_channel` を呼び直す (新しいバックエンドを起動し、保留
+  していたナビゲーションから再生し直す)。チャンネルを離れるか、新しい
+  バックエンドが起動するとボタンは通常の ■/▶ に戻る。
+- Wayland 切断も同一の再起動パスに載せる (上記の `client_gone` 検出)。
+  Chrome プロセス自体は chromedriver が管理するため、セッションの作り
+  直しで復旧できる。embedded サーバー自体の再起動は不要 (サーバーは
+  tvjp 側で生き続け、新しい Chrome が同じソケットに接続する)。
+- `ChromeBackend::close()` の join に 15 秒のタイムアウト
+  (`CHROME_CLOSE_JOIN_TIMEOUT`) を付けた。超過時は warn ログを出して
+  join を切り離したスレッドに任せ、GUI を無期限に止めない。
+- 一時停止/再開の同期 eval は非同期化せず、タイムアウトを短くした
+  (`pause_video` 10 秒→3 秒、`resume_video` 15 秒→3 秒)。どちらも
+  GUI スレッドでブロックする eval だが、停止/再開はベストエフォートの
+  トグルで、失敗時のフォールバック (再開失敗時はチャンネルを開き直す、
+  停止失敗時は警告のみ) が既にあるため。非同期化はボタンのための複数
+  フレームにまたがる状態機械が必要になり、見合わない。`video_state`
+  は従来通り `video_state_async` を使う (読み込みポーリング)。
+- テスト: `chrome_lifecycle_chromedriver_kill_restart` (ignore 付き、
+  `src/chrome.rs` の tests)。chromedriver を kill してヘルスチェック
+  が死亡を検出すること、バックエンドを閉じて再起動できることを確認する
+  (ヘッドレス)。実 GUI での ↻ ボタン切り替え・押下の確認は未検証。
+
 ## 読み込み中表示
 
 チャンネル選択から再生が確認されるまで、■/▶ トグルボタンは読み込み
