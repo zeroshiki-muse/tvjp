@@ -5155,4 +5155,389 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
             );
         }
     }
+
+    /// Frame-lag probe: does the web tile show Chrome's frames late?
+    ///
+    /// Opens tests/frame_lag_probe.html (a rAF counter whose frame
+    /// number is also encoded as on/off blocks + a colour strip, so
+    /// the displayed frame can be read out of pixels without OCR)
+    /// in a real Chrome through the embedded server, then polls
+    /// `frame_serial()` about every 1 ms and decodes the frame
+    /// number out of each newly presented wl_shm buffer
+    /// (`latest_frame`). The presented buffer is what the GUI
+    /// uploads to the egui tile texture, so this measures the
+    /// display path; a WebDriver screenshot would bypass it and
+    /// prove nothing. Each presented frame is matched against the
+    /// page's own [frame, performance.now()] history (via eval) to
+    /// give the lag in ms and in frames, plus the displayed fps vs
+    /// the page's fps.
+    ///
+    /// Verdict thresholds (see the FRAMELAG lines): a healthy
+    /// pipeline shows a mean lag inside one frame interval
+    /// (~16.7 ms at 60 fps) — rAF to commit is sub-frame. A mean
+    /// lag over 25 ms (~1.5 frames) or a p95 over 50 ms (~3 frames)
+    /// counts as lag present and is the trigger for the dma-buf work
+    /// (Phase B). The test itself only asserts measurement
+    /// validity (page animates, decode is exact, frames arrive);
+    /// the lag verdict is printed, not asserted.
+    ///
+    /// Run under a nested weston (Wayland side, embedded-server
+    /// path), not Xvfb/X11:
+    ///   cargo test --release --features wayland probe_frame_lag -- \
+    ///     --ignored --nocapture --test-threads=1
+    fn lag_decode(rgba: &[u8], w: u32, h: u32) -> Option<u32> {
+        if w < 1280 || h < 720 {
+            return None;
+        }
+        let px = |x: usize, y: usize| -> (u8, u8, u8) {
+            let i = (y * w as usize + x) * 4;
+            (rgba[i], rgba[i + 1], rgba[i + 2])
+        };
+        // Magenta anchor: the surface must map 1:1 to page pixels.
+        if px(1120, 60) != (255, 0, 255) {
+            return None;
+        }
+        let mut n: u32 = 0;
+        for i in 0..12 {
+            let (r, g, b) = px(40 + i * 56 + 20, 250);
+            if r > 128 && g > 128 && b > 128 {
+                n |= 1 << i;
+            } else if r < 128 && g < 128 && b < 128 {
+                // bit 0
+            } else {
+                return None;
+            }
+        }
+        // Redundancy strip: red must equal the low byte of the bit
+        // row, green is a constant 128.
+        let (r, g, b) = px(640, 315);
+        if !(126..=130).contains(&g) || (r as i32 - (255 - b) as i32).abs() > 2 {
+            return None;
+        }
+        if r as u32 != n & 0xff {
+            return None;
+        }
+        Some(n)
+    }
+
+    async fn probe_frame_lag_run(duration: Duration) {
+        let server = EmbeddedServer::start().expect("start embedded server");
+        server.set_size(1280, 720);
+        let dir =
+            std::env::temp_dir().join(format!("tvjp-wl-probe-framelag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("probe dir");
+        let page = dir.join("frame_lag_probe.html");
+        std::fs::write(&page, include_str!("../tests/frame_lag_probe.html"))
+            .expect("write probe page");
+        let url = format!("file://{}", page.display());
+
+        let chromedriver = crate::chrome::chromedriver_binary().expect("chromedriver not found");
+        let chrome_bin = crate::chrome::chrome_binary().expect("chrome not found");
+        let port = probe_free_port();
+        let cd_log = dir.join("chromedriver.log");
+        let cd_err = std::fs::File::create(&cd_log).expect("cd log");
+        let mut child = std::process::Command::new(&chromedriver)
+            .arg(format!("--port={port}"))
+            .env("WAYLAND_DISPLAY", server.socket_name())
+            .env("XDG_RUNTIME_DIR", EmbeddedServer::runtime_dir())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(cd_err))
+            .spawn()
+            .expect("spawn chromedriver");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+                break;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("chromedriver did not listen in 15 s");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let profile = dir.join("profile");
+        let mut caps = thirtyfour::DesiredCapabilities::chrome();
+        {
+            use thirtyfour::common::capabilities::chromium::ChromiumLikeCapabilities;
+            caps.set_binary(&chrome_bin).expect("set_binary");
+            caps.add_arg(&format!("--user-data-dir={}", profile.display()))
+                .expect("arg");
+            caps.add_arg(&format!("--app={url}")).expect("arg");
+            caps.add_arg("--ozone-platform=wayland").expect("arg");
+            caps.add_arg("--window-size=1280,720").expect("arg");
+            caps.add_arg("--no-first-run").expect("arg");
+            caps.add_arg("--password-store=basic").expect("arg");
+            caps.add_arg("--disable-blink-features=AutomationControlled")
+                .expect("arg");
+            caps.add_exclude_switch("enable-automation").expect("arg");
+        }
+        let driver = tokio::time::timeout(
+            Duration::from_secs(60),
+            thirtyfour::WebDriver::new(&format!("http://127.0.0.1:{port}"), caps),
+        )
+        .await
+        .expect("webdriver new timeout")
+        .expect("webdriver new failed");
+        let mut failures: Vec<String> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !server.toplevel_mapped() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        eprintln!("FRAMELAG toplevel_mapped={}", server.toplevel_mapped());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        // Validity 1: the page itself must animate at ~60 fps.
+        // (If rAF is throttled, the lag numbers are meaningless.)
+        let f0 = probe_eval(&driver, "return window.__lag.frame;")
+            .await
+            .as_f64()
+            .unwrap_or(-1.0);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let f1 = probe_eval(&driver, "return window.__lag.frame;")
+            .await
+            .as_f64()
+            .unwrap_or(-1.0);
+        let page_fps = f1 - f0;
+        eprintln!("FRAMELAG page frames {f0} -> {f1} in 1 s (page_fps={page_fps})");
+        if page_fps < 50.0 {
+            failures.push(format!("page_fps={page_fps}, want >= 50"));
+        }
+
+        // Validity 2: the presented frame must decode, and must be
+        // at or behind the page's current frame.
+        let mut first_decoded: Option<u32> = None;
+        if let Some((w, h, rgba, _)) = server.latest_frame(0) {
+            match lag_decode(&rgba, w, h) {
+                Some(n) => {
+                    first_decoded = Some(n);
+                    let cur = probe_eval(&driver, "return window.__lag.frame;")
+                        .await
+                        .as_f64()
+                        .unwrap_or(-1.0);
+                    eprintln!("FRAMELAG spot check: presented frame={n} page frame={cur}");
+                    if (cur as u32) < n {
+                        failures.push(format!("presented frame {n} is ahead of page frame {cur}"));
+                    }
+                }
+                None => failures.push("first presented frame did not decode".to_string()),
+            }
+        } else {
+            failures.push("no presented frame after warmup".to_string());
+        }
+
+        // Sampling loop: poll the presented-buffer serial; on each
+        // change, timestamp the arrival (wall clock, ms) and decode
+        // the frame number out of the pixels.
+        let wall0 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("wall clock")
+            .as_secs_f64()
+            * 1000.0;
+        let load_start = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        eprintln!(
+            "FRAMELAG loadavg at start: {} cpus={:?}",
+            load_start.trim(),
+            std::thread::available_parallelism().map(|n| n.get())
+        );
+        let inst0 = Instant::now();
+        let end = inst0 + duration;
+        let mut last_serial = server.frame_serial();
+        // (arrival wall ms, decoded frame mod 4096)
+        let mut samples: Vec<(f64, u32)> = Vec::new();
+        let mut decode_errors = 0usize;
+        let mut pre_roll = 0usize;
+        let mut skipped = 0usize;
+        let mut missed_serials = 0u64;
+        let mut started = first_decoded.is_some();
+        let mut prev_frame: Option<u32> = first_decoded;
+        let mut monotonic_violations = 0usize;
+        // Poll-loop gaps: a stall here misses serial bumps and
+        // timestamps the next frame late, so it is reported.
+        let mut prev_it: Option<Instant> = None;
+        let mut max_gap_ms = 0.0f64;
+        let mut gaps_over_16ms = 0usize;
+        while Instant::now() < end {
+            let it = Instant::now();
+            if let Some(prev) = prev_it {
+                let gap = it.duration_since(prev).as_secs_f64() * 1000.0;
+                if gap > max_gap_ms {
+                    max_gap_ms = gap;
+                }
+                if gap > 16.0 {
+                    gaps_over_16ms += 1;
+                }
+            }
+            prev_it = Some(it);
+            let s = server.frame_serial();
+            if s != last_serial {
+                if s > last_serial + 1 {
+                    missed_serials += s - last_serial - 1;
+                }
+                last_serial = s;
+                let now = Instant::now();
+                let wall_ms = wall0 + now.duration_since(inst0).as_secs_f64() * 1000.0;
+                match server.latest_frame(s - 1) {
+                    Some((w, h, rgba, got_serial)) if got_serial == s => {
+                        match lag_decode(&rgba, w, h) {
+                            Some(n) => {
+                                if !started {
+                                    started = true;
+                                }
+                                if let Some(p) = prev_frame {
+                                    // Frames advance; equal is a
+                                    // re-present, backward is a
+                                    // decode or pipeline error.
+                                    // (mod-4096 wrap is handled at
+                                    // lookup time, not here.)
+                                    if n != p && n.wrapping_sub(p) > 100 {
+                                        monotonic_violations += 1;
+                                    }
+                                }
+                                prev_frame = Some(n);
+                                samples.push((wall_ms, n));
+                            }
+                            None => {
+                                if started {
+                                    decode_errors += 1;
+                                } else {
+                                    pre_roll += 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => skipped += 1,
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let load_end = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        let sample_secs = inst0.elapsed().as_secs_f64();
+        let distinct: std::collections::HashSet<u32> = samples.iter().map(|(_, n)| *n).collect();
+        let display_fps = distinct.len() as f64 / sample_secs;
+        eprintln!(
+            "FRAMELAG sampled {} presented frames in {:.2} s \
+             ({} distinct, display_fps={:.1}, decode_errors={} \
+             pre_roll={} skipped={} missed_serials={} monotonic_violations={} \
+             max_poll_gap={:.1} ms gaps_over_16ms={} loadavg_end={})",
+            samples.len(),
+            sample_secs,
+            distinct.len(),
+            display_fps,
+            decode_errors,
+            pre_roll,
+            skipped,
+            missed_serials,
+            monotonic_violations,
+            max_gap_ms,
+            gaps_over_16ms,
+            load_end.trim()
+        );
+        if samples.len() < (duration.as_secs_f64() * 30.0) as usize {
+            failures.push(format!(
+                "only {} presented frames in {:?}, want >= {}",
+                samples.len(),
+                duration,
+                (duration.as_secs_f64() * 30.0) as usize
+            ));
+        }
+        if decode_errors > 0 {
+            failures.push(format!("decode_errors={decode_errors}"));
+        }
+        if monotonic_violations > 0 {
+            failures.push(format!("monotonic_violations={monotonic_violations}"));
+        }
+
+        // Match each presented frame against the page history:
+        // lag = arrival wall ms - (timeOrigin + t_perf(frame)).
+        let hist = probe_eval(&driver, "return window.__lagHistory();").await;
+        let time_origin = hist
+            .get("timeOrigin")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(f64::NAN);
+        let mut by_frame: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
+        if let Some(arr) = hist.get("hist").and_then(|v| v.as_array()) {
+            for pair in arr {
+                if let Some(p) = pair.as_array() {
+                    if p.len() == 2 {
+                        if let (Some(f), Some(t)) = (p[0].as_f64(), p[1].as_f64()) {
+                            by_frame.insert(f as u32, t);
+                        }
+                    }
+                }
+            }
+        }
+        let page_last = hist.get("frame").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+        eprintln!(
+            "FRAMELAG history: timeOrigin={time_origin:.1} page_last_frame={page_last} entries={}",
+            by_frame.len()
+        );
+        let mut lags: Vec<f64> = Vec::new();
+        let mut lookup_misses = 0usize;
+        for (wall_ms, n) in &samples {
+            // Decoded frame is mod 4096; unwrap against the history.
+            let mut t: Option<f64> = None;
+            for k in 0..8 {
+                if let Some(v) = by_frame.get(&(*n + k * 4096)) {
+                    t = Some(*v);
+                    break;
+                }
+            }
+            match t {
+                Some(tp) => lags.push(wall_ms - (time_origin + tp)),
+                None => lookup_misses += 1,
+            }
+        }
+        eprintln!(
+            "FRAMELAG lag samples={} lookup_misses={}",
+            lags.len(),
+            lookup_misses
+        );
+        if lookup_misses > 0 {
+            failures.push(format!("lookup_misses={lookup_misses}"));
+        }
+        if !lags.is_empty() {
+            lags.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let n = lags.len();
+            let mean = lags.iter().sum::<f64>() / n as f64;
+            let p50 = lags[(n as f64 * 0.50) as usize];
+            let p95 = lags[((n - 1) as f64 * 0.95).round() as usize];
+            let max = lags[n - 1];
+            let min = lags[0];
+            let frame_ms = 1000.0 / page_fps.max(1.0);
+            eprintln!(
+                "FRAMELAG lag ms: mean={mean:.1} p50={p50:.1} p95={p95:.1} max={max:.1} min={min:.1} (frame={frame_ms:.1} ms)"
+            );
+            eprintln!(
+                "FRAMELAG lag frames: mean={:.2} p50={:.2} p95={:.2} max={:.2} min={:.2}",
+                mean / frame_ms,
+                p50 / frame_ms,
+                p95 / frame_ms,
+                max / frame_ms,
+                min / frame_ms
+            );
+            let lag_present = mean > 25.0 || p95 > 50.0;
+            eprintln!(
+                "FRAMELAG verdict: {} (threshold: mean > 25 ms or p95 > 50 ms)",
+                if lag_present {
+                    "LAG PRESENT"
+                } else {
+                    "NO SIGNIFICANT LAG"
+                }
+            );
+        }
+
+        let _ = driver.quit().await;
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failures.is_empty(), "probe failures: {failures:?}");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn probe_frame_lag_20s() {
+        probe_frame_lag_run(Duration::from_secs(20)).await;
+    }
 }
