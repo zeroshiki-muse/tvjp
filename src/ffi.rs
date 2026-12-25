@@ -28,8 +28,14 @@
 //!   rule), `tvjp_play_next` / `tvjp_play_prev` move to the next /
 //!   previous web channel in the session's genre (restarting
 //!   headless Chrome for it), and `tvjp_play_stop` closes Chrome
-//!   and frees the handle.
-//!   A session must be used from one thread at a time.
+//!   and frees the handle. Handles are `Arc`-managed (see
+//!   `session_arc`): a handle is a raw pointer into an
+//!   `Arc<TvjpSession>`, so calls from several threads are safe —
+//!   each call holds its own `Arc` clone for its duration, and a
+//!   concurrent `tvjp_play_stop` cannot free the session under an
+//!   in-flight call. `tvjp_play_stop` itself must still be called
+//!   at most once per handle (as with `free`); after it returns,
+//!   the handle must not be used again.
 //! - 1seg channels cannot be played from here: 1seg playback needs
 //!   the GUI (receiver + decoder). `tvjp_play_start` on a 1seg id
 //!   fails with an explanatory error; use the GUI or
@@ -41,7 +47,7 @@
 use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
@@ -380,6 +386,15 @@ pub extern "C" fn tvjp_set_audio_mode(
 /// (auto-play + in-window fullscreen) runs as in the GUI; in
 /// headless mode the fullscreen step is a no-op for display but
 /// playback still starts.
+///
+/// Ownership: the C handle is a raw pointer into an
+/// `Arc<TvjpSession>` (`tvjp_play_start` hands out
+/// `Arc::into_raw`; `tvjp_play_stop` takes that one reference
+/// back with `Arc::from_raw`). No global registry: the session
+/// lives exactly as long as the caller's handle plus any
+/// in-flight calls' clones. Fields are behind `Mutex`es, so
+/// concurrent calls through the handle are safe; `stop` closes
+/// the backend idempotently (`backend.take()`).
 pub struct TvjpSession {
     backend: Mutex<Option<ChromeBackend>>,
     profile_dir: PathBuf,
@@ -394,6 +409,36 @@ pub struct TvjpSession {
 }
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Reconstruct the session `Arc` for the duration of one FFI call.
+///
+/// The C handle is a raw pointer into an `Arc<TvjpSession>` (see
+/// `tvjp_play_start`): `Arc::from_raw` takes the caller's
+/// reference back, `clone` takes a second one for this call, and
+/// the reconstructed `Arc` is forgotten so the caller's reference
+/// stays owned by the handle. The returned clone keeps the
+/// session alive until this call returns, so a concurrent
+/// `tvjp_play_stop` cannot free it under us. Returns `None` for
+/// a NULL handle. A handle whose `stop` already returned (and
+/// whose last reference is gone) is dangling: using it is
+/// undefined behaviour, as with `free`.
+fn session_arc(session: *const TvjpSession) -> Option<Arc<TvjpSession>> {
+    if session.is_null() {
+        return None;
+    }
+    // SAFETY: `session` came from `tvjp_play_start`
+    // (`Arc::into_raw`) and is still live: either the caller
+    // still owns its reference, or an in-flight call holds a
+    // clone. `from_raw` + `clone` + `forget` is refcount-neutral
+    // (the forgotten Arc never runs its destructor), so the
+    // caller's reference is untouched.
+    unsafe {
+        let arc = Arc::from_raw(session);
+        let cloned = Arc::clone(&arc);
+        std::mem::forget(arc);
+        Some(cloned)
+    }
+}
 
 /// Start a headless Chrome for one web channel (its own throwaway
 /// profile) and navigate to it with the player driver. Shared by
@@ -473,7 +518,7 @@ pub extern "C" fn tvjp_play_start(
             channels_path: path.clone(),
             channel: Mutex::new((web.id.clone(), web.name.clone())),
         };
-        Box::into_raw(Box::new(session))
+        Arc::into_raw(Arc::new(session)) as *mut TvjpSession
     }));
     match result {
         Ok(p) => p,
@@ -490,7 +535,7 @@ pub extern "C" fn tvjp_play_start(
 #[no_mangle]
 pub extern "C" fn tvjp_play_state(session: *const TvjpSession) -> *mut c_char {
     guard_json(|| {
-        let Some(s) = (unsafe { session.as_ref() }) else {
+        let Some(s) = session_arc(session) else {
             return return_error("null session");
         };
         let guard = s.backend.lock().unwrap_or_else(|e| e.into_inner());
@@ -524,7 +569,7 @@ pub extern "C" fn tvjp_play_eval(
     script: *const c_char,
 ) -> *mut c_char {
     guard_json(|| {
-        let Some(s) = (unsafe { session.as_ref() }) else {
+        let Some(s) = session_arc(session) else {
             return return_error("null session");
         };
         let Some(js) = arg_str(script).filter(|s| !s.is_empty()) else {
@@ -542,23 +587,35 @@ pub extern "C" fn tvjp_play_eval(
 }
 
 /// Stop the session: quit Chrome + chromedriver, delete the
-/// throwaway profile, and free the handle. NULL-safe; stopping
-/// twice is a no-op for the second call only if the pointer is not
-/// reused (use-after-stop is undefined behaviour, as with free).
+/// throwaway profile, and free the handle. NULL-safe. The close
+/// itself is idempotent: a second stop on a still-live handle (a
+/// concurrent call's clone keeping it alive) finds no backend and
+/// is a no-op. But `stop` must be called at most once per handle:
+/// it takes ownership of the caller's `Arc` reference, so a second
+/// `stop` after the first one returned is a double-free
+/// (undefined behaviour, as with `free`); the Python wrapper
+/// enforces this with its lock. A panic inside `stop` (none is
+/// expected: `ChromeBackend::close` never panics) is caught
+/// instead of unwinding across the FFI boundary.
 #[no_mangle]
 pub extern "C" fn tvjp_play_stop(session: *mut TvjpSession) {
     if session.is_null() {
         return;
     }
-    // SAFETY: `session` came from `tvjp_play_start` and has not
-    // been stopped before; taking ownership here frees it exactly once.
-    let boxed = unsafe { Box::from_raw(session) };
-    if let Ok(mut guard) = boxed.backend.lock() {
-        if let Some(mut backend) = guard.take() {
-            backend.close();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `session` came from `tvjp_play_start` and has not
+        // been stopped before; this takes ownership of the caller's
+        // Arc reference. In-flight calls hold their own clones, so
+        // the session lives until they return.
+        let arc = unsafe { Arc::from_raw(session) };
+        if let Ok(mut guard) = arc.backend.lock() {
+            if let Some(mut backend) = guard.take() {
+                backend.close();
+            }
         }
-    }
-    let _ = std::fs::remove_dir_all(&boxed.profile_dir);
+        let _ = std::fs::remove_dir_all(&arc.profile_dir);
+        // `arc` drops here: the caller's reference is gone.
+    }));
 }
 
 /// Run `script` in the session's page and wrap the value in the
@@ -566,7 +623,7 @@ pub extern "C" fn tvjp_play_stop(session: *mut TvjpSession) {
 /// pages with no main video are error JSONs (except
 /// `tvjp_play_video`, which reports `exists: false` instead).
 fn play_video_json(session: *const TvjpSession, script: &str, async_script: bool) -> *mut c_char {
-    let Some(s) = (unsafe { session.as_ref() }) else {
+    let Some(s) = session_arc(session) else {
         return return_error("null session");
     };
     let guard = s.backend.lock().unwrap_or_else(|e| e.into_inner());
@@ -597,7 +654,7 @@ fn play_video_json(session: *const TvjpSession, script: &str, async_script: bool
 #[no_mangle]
 pub extern "C" fn tvjp_play_video(session: *const TvjpSession) -> *mut c_char {
     guard_json(|| {
-        let Some(s) = (unsafe { session.as_ref() }) else {
+        let Some(s) = session_arc(session) else {
             return return_error("null session");
         };
         let guard = s.backend.lock().unwrap_or_else(|e| e.into_inner());
@@ -680,7 +737,7 @@ pub extern "C" fn tvjp_play_volume(session: *const TvjpSession, volume: f64) -> 
 #[no_mangle]
 pub extern "C" fn tvjp_play_click_video(session: *const TvjpSession) -> *mut c_char {
     guard_json(|| {
-        let Some(s) = (unsafe { session.as_ref() }) else {
+        let Some(s) = session_arc(session) else {
             return return_error("null session");
         };
         let guard = s.backend.lock().unwrap_or_else(|e| e.into_inner());
@@ -701,7 +758,7 @@ fn play_switch(
     session: *const TvjpSession,
     forward: bool,
 ) -> Result<serde_json::Value, String> {
-    let Some(s) = (unsafe { session.as_ref() }) else {
+    let Some(s) = session_arc(session) else {
         return Err("null session".to_string());
     };
     let current_id = s
@@ -991,5 +1048,76 @@ mod tests {
         assert_eq!(v["ok"], false, "{v}");
         let v = json_str(tvjp_play_prev(std::ptr::null()));
         assert_eq!(v["ok"], false, "{v}");
+    }
+
+    /// A session with no backend (no Chrome): exercises the handle
+    /// lifetime, not playback. Returns the Arc (held by the test,
+    /// so the allocation stays alive, as an in-flight call's clone
+    /// would) and the raw handle (owning one reference of its own,
+    /// as `tvjp_play_start` hands out).
+    fn dummy_session() -> (Arc<TvjpSession>, *mut TvjpSession) {
+        let arc = Arc::new(TvjpSession {
+            backend: Mutex::new(None),
+            profile_dir: std::env::temp_dir().join(format!(
+                "tvjp-ffi-dummy-{}-{}",
+                std::process::id(),
+                SESSION_COUNTER.fetch_add(1, Ordering::SeqCst)
+            )),
+            channels_path: PathBuf::from("channels.toml"),
+            channel: Mutex::new(("dummy".to_string(), "Dummy".to_string())),
+        });
+        let raw = Arc::into_raw(Arc::clone(&arc)) as *mut TvjpSession;
+        (arc, raw)
+    }
+
+    #[test]
+    fn play_stop_is_safe_while_a_call_holds_the_session() {
+        // The old `Box::from_raw` stop freed the session under any
+        // in-flight call; with the Arc handle the session survives
+        // until the in-flight call's clone drops.
+        let (held, raw) = dummy_session();
+        tvjp_play_stop(raw);
+        // The test's clone keeps the allocation alive, so a call on
+        // the stopped handle still finds a live (closed) session
+        // instead of freed memory.
+        let v = json_str(tvjp_play_state(raw));
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["error"], "session is closed", "{v}");
+        // A second stop on the same handle is still a double-free
+        // (the caller's reference is gone) and is NOT tested here;
+        // the Python wrapper prevents it. Dropping the last clone
+        // frees the session exactly once.
+        drop(held);
+    }
+
+    #[test]
+    fn play_concurrent_state_and_stop_do_not_crash() {
+        // Threads hammer `tvjp_play_state` on one handle while the
+        // main thread stops it: every call must return a valid JSON
+        // ("session is closed" — the dummy has no backend), never a
+        // crash or a torn read. The test's clone keeps the
+        // allocation alive, as an in-flight call's clone would.
+        let (held, raw) = dummy_session();
+        let raw_usize = raw as usize;
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let b = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                let raw = raw_usize as *mut TvjpSession;
+                b.wait();
+                for _ in 0..50 {
+                    let v = json_str(tvjp_play_state(raw));
+                    assert_eq!(v["ok"], false, "{v}");
+                    assert_eq!(v["error"], "session is closed", "{v}");
+                }
+            }));
+        }
+        barrier.wait();
+        tvjp_play_stop(raw);
+        for t in threads {
+            t.join().expect("state thread panicked");
+        }
+        drop(held);
     }
 }

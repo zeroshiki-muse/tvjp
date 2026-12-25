@@ -1630,8 +1630,13 @@ C ABI + ctypes を採用した。理由:
 - `tvjp_play_stop(session)` — Chrome + chromedriver を終了し、
   使い捨てプロファイルを削除してハンドルを解放する。NULL 可。
 
-セッションは一度に 1 スレッドから使うこと。`tvjp_play_stop` 後の
-ハンドルの再利用は未定義動作 (free 後の使用と同じ)。
+セッションのハンドルは `Arc<TvjpSession>` への生ポインタ
+(グローバルレジストリなし)。各 FFI 呼び出しは一時的に Arc を
+再構成して clone を保持するため、複数スレッドからの同時呼び出しは
+安全で、実行中の呼び出しがある間の `tvjp_play_stop` はセッションを
+解放しない。`stop` は冪等に close する (backend の take)。
+ただし `stop` 自体はハンドルあたり最大1回: 返った後のハンドルの
+再利用は未定義動作 (free 後の使用と同じ)。
 
 ### Python API (`python/src/tvjp/__init__.py`)
 
