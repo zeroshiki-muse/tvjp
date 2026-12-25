@@ -18,6 +18,8 @@ use crate::audio::AudioMode;
 use url::Url;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Read an environment variable under its new `TVJP_*` name, falling
 /// back to the old `TV_VIEWER_*` name so settings made before the
@@ -268,6 +270,7 @@ pub struct Config {
     pub volume: Option<f32>,
     #[serde(default)]
     pub muted: Option<bool>,
+    #[serde(default)]
     pub channel: Vec<Channel>,
     /// Internet TV / live streaming channels (CEF). Empty = none.
     #[serde(default)]
@@ -280,6 +283,25 @@ fn default_ppm() -> f64 {
 
 fn default_gi() -> f64 {
     0.125
+}
+
+/// Process-wide lock serializing all channels.toml
+/// read-modify-write cycles (GUI volume / audio-mode saves vs the
+/// background refresh thread). The refresh fetch itself (minutes
+/// of headless Chrome) runs outside the lock; only the final
+/// re-read + merge + write holds it, so a GUI save is never
+/// blocked for minutes.
+static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Counter for unique temp-file names (the pid alone is not
+/// enough: two writers in one process share it).
+static CONFIG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn config_write_lock() -> std::sync::MutexGuard<'static, ()> {
+    // Poisoned only if a previous holder panicked mid-write; the
+    // file itself is still consistent (see write_atomic_locked),
+    // so continue instead of panicking the GUI thread.
+    CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Config {
@@ -714,49 +736,141 @@ impl Config {
         channel.freq_mhz * 1e6 * (1.0 + self.freq_correction_ppm * 1e-6)
     }
 
+    /// Write `text` to `path` atomically: temp file in the same
+    /// directory -> sync_all -> re-parse as TOML (plus `validate()`
+    /// warnings when it also parses as a Config) -> rename ->
+    /// directory sync. A crash or a validation failure leaves the
+    /// old file untouched; a stale temp file is harmless (same
+    /// directory, distinct name, never read back). The caller must
+    /// hold the config write lock.
+    fn write_atomic_locked(path: &Path, text: &str) -> Result<()> {
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let name = path
+            .file_name()
+            .with_context(|| format!("no file name in {}", path.display()))?;
+        let tmp = dir.join(format!(
+            ".{}.tmp-{}-{}",
+            name.to_string_lossy(),
+            std::process::id(),
+            CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let write_result = (|| -> Result<()> {
+            fs::write(&tmp, text)
+                .with_context(|| format!("cannot write {}", tmp.display()))?;
+            let f = fs::File::open(&tmp)
+                .with_context(|| format!("cannot open {}", tmp.display()))?;
+            f.sync_all()
+                .with_context(|| format!("cannot sync {}", tmp.display()))?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        // Re-parse before the rename: a bad write must never
+        // replace a good config. The check is TOML syntax only:
+        // a file with no [[channel]] section yet (e.g. a fresh
+        // config a GUI volume save is updating) is still a valid
+        // document, and must keep working as before. When the
+        // text also parses as a Config, its validate() warnings
+        // are logged (not fatal).
+        match toml::from_str::<toml::Value>(text) {
+            Ok(_) => {
+                if let Ok(cfg) = toml::from_str::<Config>(text) {
+                    for w in cfg.validate() {
+                        log::warn!("config {}: {w}", path.display());
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                anyhow::bail!(
+                    "refusing to write invalid channels.toml to {}: {e}",
+                    path.display()
+                );
+            }
+        }
+        fs::rename(&tmp, path).with_context(|| {
+            format!("cannot rename {} to {}", tmp.display(), path.display())
+        })?;
+        // Sync the directory so the rename itself is durable.
+        #[cfg(unix)]
+        {
+            if let Ok(dir_f) = fs::File::open(dir) {
+                let _ = dir_f.sync_all();
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically write `text` to `path` (see write_atomic_locked).
+    pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
+        let _guard = config_write_lock();
+        Self::write_atomic_locked(path, text)
+    }
+
+    /// Read `path`, apply `f` to its current contents, and
+    /// atomically write the result back when it changed — all under
+    /// the config write lock, so a GUI save and a refresh merge can
+    /// never interleave a read-modify-write. The transform runs on
+    /// the freshly re-read text, so concurrent writers merge
+    /// instead of clobbering each other.
+    pub fn atomic_update<F>(path: &Path, f: F) -> Result<()>
+    where
+        F: FnOnce(&str) -> Result<String>,
+    {
+        let _guard = config_write_lock();
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        let new_text = f(&text)?;
+        if new_text != text {
+            Self::write_atomic_locked(path, &new_text)?;
+        }
+        Ok(())
+    }
+
     /// Write (or update) the `audio_mode = "..."` line in channels.toml,
     /// preserving the rest of the file byte-for-byte (comments included).
     /// If no such line exists, insert one after the `hwaccel` line
     /// (or at the end of the file if there is none).
     pub fn save_audio_mode(path: &Path, mode: AudioMode) -> Result<()> {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("cannot read {}", path.display()))?;
-        let want = format!("audio_mode = \"{}\"", mode.as_str());
-        let is_mode_line = |line: &str| {
-            line.trim_start()
-                .strip_prefix("audio_mode")
-                .map(|rest| rest.trim_start().starts_with('='))
-                .unwrap_or(false)
-        };
-        let mut out: Vec<String> = Vec::new();
-        let mut done = false;
-        for line in text.lines() {
-            if !done && is_mode_line(line) {
-                out.push(want.clone());
-                done = true;
-            } else {
-                out.push(line.to_string());
-            }
-        }
-        if !done {
-            let mut inserted = false;
-            let mut out2: Vec<String> = Vec::new();
-            for line in out {
-                out2.push(line.clone());
-                if !inserted && line.trim_start().starts_with("hwaccel") {
-                    out2.push(want.clone());
-                    inserted = true;
+        Self::atomic_update(path, |text| {
+            let want = format!("audio_mode = \"{}\"", mode.as_str());
+            let is_mode_line = |line: &str| {
+                line.trim_start()
+                    .strip_prefix("audio_mode")
+                    .map(|rest| rest.trim_start().starts_with('='))
+                    .unwrap_or(false)
+            };
+            let mut out: Vec<String> = Vec::new();
+            let mut done = false;
+            for line in text.lines() {
+                if !done && is_mode_line(line) {
+                    out.push(want.clone());
+                    done = true;
+                } else {
+                    out.push(line.to_string());
                 }
             }
-            if !inserted {
-                out2.push(want);
+            if !done {
+                let mut inserted = false;
+                let mut out2: Vec<String> = Vec::new();
+                for line in out {
+                    out2.push(line.clone());
+                    if !inserted && line.trim_start().starts_with("hwaccel") {
+                        out2.push(want.clone());
+                        inserted = true;
+                    }
+                }
+                if !inserted {
+                    out2.push(want);
+                }
+                out = out2;
             }
-            out = out2;
-        }
-        let mut text = out.join("\n");
-        text.push('\n');
-        fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))?;
-        Ok(())
+            let mut text = out.join("\n");
+            text.push('\n');
+            Ok(text)
+        })
     }
 
     /// Write (or update) the `volume = 0.80` and `muted = false`
@@ -767,66 +881,65 @@ impl Config {
     /// insert it after the `audio_mode` line (or the `hwaccel` line,
     /// or at the end of the file).
     pub fn save_volume(path: &Path, volume: f32, muted: bool) -> Result<()> {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("cannot read {}", path.display()))?;
-        let want_volume = format!("volume = {:.2}", volume.clamp(0.0, 1.0));
-        let want_muted = format!("muted = {}", if muted { "true" } else { "false" });
-        let is_key_line = |line: &str, key: &str| {
-            line.trim_start()
-                .strip_prefix(key)
-                .map(|rest| rest.trim_start().starts_with('='))
-                .unwrap_or(false)
-        };
-        let mut out: Vec<String> = Vec::new();
-        let mut done_volume = false;
-        let mut done_muted = false;
-        for line in text.lines() {
-            if !done_volume && is_key_line(line, "volume") {
-                out.push(want_volume.clone());
-                done_volume = true;
-            } else if !done_muted && is_key_line(line, "muted") {
-                out.push(want_muted.clone());
-                done_muted = true;
-            } else {
-                out.push(line.to_string());
-            }
-        }
-        // Insert any missing line after the `audio_mode` line, else
-        // after the `hwaccel` line, else at the end.
-        for (done, want) in [(&mut done_volume, &want_volume), (&mut done_muted, &want_muted)] {
-            if *done {
-                continue;
-            }
-            let mut inserted = false;
-            let mut out2: Vec<String> = Vec::new();
-            for line in out {
-                out2.push(line.clone());
-                if !inserted && is_key_line(&line, "audio_mode") {
-                    out2.push((*want).clone());
-                    inserted = true;
+        Self::atomic_update(path, |text| {
+            let want_volume = format!("volume = {:.2}", volume.clamp(0.0, 1.0));
+            let want_muted = format!("muted = {}", if muted { "true" } else { "false" });
+            let is_key_line = |line: &str, key: &str| {
+                line.trim_start()
+                    .strip_prefix(key)
+                    .map(|rest| rest.trim_start().starts_with('='))
+                    .unwrap_or(false)
+            };
+            let mut out: Vec<String> = Vec::new();
+            let mut done_volume = false;
+            let mut done_muted = false;
+            for line in text.lines() {
+                if !done_volume && is_key_line(line, "volume") {
+                    out.push(want_volume.clone());
+                    done_volume = true;
+                } else if !done_muted && is_key_line(line, "muted") {
+                    out.push(want_muted.clone());
+                    done_muted = true;
+                } else {
+                    out.push(line.to_string());
                 }
             }
-            if !inserted {
-                let mut out3: Vec<String> = Vec::new();
-                for line in out2 {
-                    out3.push(line.clone());
-                    if !inserted && line.trim_start().starts_with("hwaccel") {
-                        out3.push((*want).clone());
+            // Insert any missing line after the `audio_mode` line, else
+            // after the `hwaccel` line, else at the end.
+            for (done, want) in [(&mut done_volume, &want_volume), (&mut done_muted, &want_muted)] {
+                if *done {
+                    continue;
+                }
+                let mut inserted = false;
+                let mut out2: Vec<String> = Vec::new();
+                for line in out {
+                    out2.push(line.clone());
+                    if !inserted && is_key_line(&line, "audio_mode") {
+                        out2.push((*want).clone());
                         inserted = true;
                     }
                 }
                 if !inserted {
-                    out3.push((*want).clone());
+                    let mut out3: Vec<String> = Vec::new();
+                    for line in out2 {
+                        out3.push(line.clone());
+                        if !inserted && line.trim_start().starts_with("hwaccel") {
+                            out3.push((*want).clone());
+                            inserted = true;
+                        }
+                    }
+                    if !inserted {
+                        out3.push((*want).clone());
+                    }
+                    out2 = out3;
                 }
-                out2 = out3;
+                out = out2;
+                *done = true;
             }
-            out = out2;
-            *done = true;
-        }
-        let mut text = out.join("\n");
-        text.push('\n');
-        fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))?;
-        Ok(())
+            let mut text = out.join("\n");
+            text.push('\n');
+            Ok(text)
+        })
     }
 }
 
@@ -1362,5 +1475,121 @@ mod tests {
         assert_eq!(cfg.volume, Some(1.0));
         assert_eq!(cfg.channel[0].freq_mhz, 999.0);
         assert_eq!(cfg.validate().len(), 1);
+    }
+
+    fn no_temp_files_left(dir: &Path) -> bool {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains(".tmp-"))
+    }
+
+    #[test]
+    fn write_atomic_writes_valid_config_and_leaves_no_temp() {
+        let s = Scratch::new("atomic_write_ok");
+        let p = s.cwd().join("channels.toml");
+        let before = "# comment\nhwaccel = \"none\"\n[[channel]]\nid = \"ch27\"\nname = \"NHK\"\nfreq_mhz = 557.142857\n";
+        s.write(&p, before);
+        let after = "# comment\nhwaccel = \"none\"\nvolume = 0.50\n[[channel]]\nid = \"ch27\"\nname = \"NHK\"\nfreq_mhz = 557.142857\n";
+        Config::write_atomic(&p, after).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), after);
+        assert!(no_temp_files_left(&s.cwd()));
+        // The written file parses and validates clean.
+        assert!(Config::load(&p).unwrap().validate().is_empty());
+    }
+
+    #[test]
+    fn write_atomic_rejects_invalid_toml_and_keeps_old_file() {
+        let s = Scratch::new("atomic_write_bad");
+        let p = s.cwd().join("channels.toml");
+        let before = "hwaccel = \"none\"\n[[channel]]\nid = \"ch27\"\nname = \"NHK\"\nfreq_mhz = 557.142857\n";
+        s.write(&p, before);
+        // Invalid TOML must never replace a good config.
+        let err = Config::write_atomic(&p, "this is not = valid toml [[[\n").unwrap_err();
+        assert!(err.to_string().contains("refusing to write invalid"), "{err:#}");
+        assert_eq!(fs::read_to_string(&p).unwrap(), before);
+        assert!(no_temp_files_left(&s.cwd()));
+        // A semantically broken config is still written (validate
+        // only warns), but the file stays parseable.
+        let bad_freq = "hwaccel = \"none\"\n[[channel]]\nid = \"ch27\"\nname = \"NHK\"\nfreq_mhz = 999.0\n";
+        Config::write_atomic(&p, bad_freq).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), bad_freq);
+        assert!(no_temp_files_left(&s.cwd()));
+    }
+
+    #[test]
+    fn stale_temp_file_is_ignored_by_load() {
+        // A crash mid-write leaves a temp file behind; it must
+        // never affect loading the real config.
+        let s = Scratch::new("atomic_stale_tmp");
+        let p = s.cwd().join("channels.toml");
+        s.write(
+            &p,
+            "hwaccel = \"none\"\n[[channel]]\nid = \"ch27\"\nname = \"NHK\"\nfreq_mhz = 557.142857\n",
+        );
+        s.write(&s.cwd().join(".channels.toml.tmp-123-0"), "garbage [[[
+");
+        let cfg = Config::load(&p).unwrap();
+        assert_eq!(cfg.channel.len(), 1);
+        // The next atomic write still succeeds with a stale temp
+        // file around (distinct temp names).
+        Config::write_atomic(&p, "hwaccel = \"vaapi\"\n[[channel]]\nid = \"ch27\"\nname = \"NHK\"\nfreq_mhz = 557.142857\n").unwrap();
+        assert_eq!(Config::load(&p).unwrap().hwaccel.as_deref(), Some("vaapi"));
+    }
+
+    #[test]
+    fn atomic_update_merges_instead_of_clobbering() {
+        // atomic_update runs its transform on the freshly re-read
+        // text: a change made by another writer just before the
+        // update is preserved, not overwritten with stale text.
+        let s = Scratch::new("atomic_update_merge");
+        let p = s.cwd().join("channels.toml");
+        s.write(&p, "hwaccel = \"none\"\nvolume = 1.00\n");
+        Config::save_volume(&p, 0.5, false).unwrap();
+        Config::atomic_update(&p, |text| Ok(format!("{text}# merged\n"))).unwrap();
+        let after = fs::read_to_string(&p).unwrap();
+        assert!(after.contains("volume = 0.50"), "{after}");
+        assert!(after.contains("# merged"), "{after}");
+        // An update that changes nothing leaves the file alone.
+        let mtime = fs::metadata(&p).unwrap().modified().unwrap();
+        Config::atomic_update(&p, |text| Ok(text.to_string())).unwrap();
+        assert_eq!(fs::metadata(&p).unwrap().modified().unwrap(), mtime);
+    }
+
+    #[test]
+    fn concurrent_saves_keep_file_parseable() {
+        // The GUI thread (volume / audio mode) and the refresh
+        // thread must never interleave a read-modify-write into a
+        // torn file: 8 threads x 25 saves each, then the file must
+        // still parse with exactly one volume and one audio_mode
+        // line, holding one of the written values.
+        let s = Scratch::new("atomic_concurrent");
+        let p = s.cwd().join("channels.toml");
+        s.write(&p, "hwaccel = \"none\"\n");
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let p = &p;
+                scope.spawn(move || {
+                    for i in 0..25 {
+                        let v = (t as f32 * 0.1 + i as f32 * 0.001).clamp(0.0, 1.0);
+                        Config::save_volume(p, v, i % 2 == 0).unwrap();
+                        let mode = match i % 3 {
+                            0 => AudioMode::Stereo,
+                            1 => AudioMode::Main,
+                            _ => AudioMode::Sub,
+                        };
+                        Config::save_audio_mode(p, mode).unwrap();
+                    }
+                });
+            }
+        });
+        let text = fs::read_to_string(&p).unwrap();
+        assert_eq!(text.matches("volume =").count(), 1, "{text}");
+        assert_eq!(text.matches("audio_mode =").count(), 1, "{text}");
+        assert!(no_temp_files_left(&s.cwd()));
+        let cfg = Config::load(&p).unwrap();
+        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+        assert!(cfg.volume.is_some());
+        assert!(cfg.audio_mode.is_some());
     }
 }

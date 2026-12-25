@@ -86,12 +86,17 @@ fn run_refresh_inner(config_path: &Path) -> Result<(String, Arc<Config>)> {
     let mut notes: Vec<String> = Vec::new();
     let mut driver_failed = false;
     let mut new_text = text.clone();
+    // Sections successfully replaced above, as (name, entries):
+    // re-applied to the freshly re-read file at write time, so a
+    // GUI save made during the fetch is merged, not clobbered.
+    let mut applied: Vec<(String, String)> = Vec::new();
 
     // ABEMA (API, via the timetable page's origin so fetch works).
     match refresh_abema(&mut backend) {
         Ok((entries, n)) => {
             new_text = replace_section(&new_text, "ABEMA", &entries)
                 .context("cannot replace ABEMA section")?;
+            applied.push(("ABEMA".to_string(), entries));
             notes.push(format!("ABEMA {n}ch"));
         }
         Err(e) => {
@@ -111,6 +116,7 @@ fn run_refresh_inner(config_path: &Path) -> Result<(String, Arc<Config>)> {
             if !entries.is_empty() {
                 new_text = replace_section(&new_text, "RCHANNEL-TV", &entries)
                     .context("cannot replace RCHANNEL-TV section")?;
+                applied.push(("RCHANNEL-TV".to_string(), entries));
             }
             notes.push(format!("Rチャンネル {n}ch"));
         }
@@ -127,6 +133,7 @@ fn run_refresh_inner(config_path: &Path) -> Result<(String, Arc<Config>)> {
         Ok((entries, names)) => {
             new_text = replace_section(&new_text, "TVER", &entries)
                 .context("cannot replace TVER section")?;
+            applied.push(("TVER".to_string(), entries));
             notes.push(format!("TVer {}ch ({})", names.len(), names.join("、")));
         }
         Err(e) => {
@@ -142,6 +149,7 @@ fn run_refresh_inner(config_path: &Path) -> Result<(String, Arc<Config>)> {
         Ok((entries, names)) => {
             new_text = replace_section(&new_text, "TBSFREE", &entries)
                 .context("cannot replace TBSFREE section")?;
+            applied.push(("TBSFREE".to_string(), entries));
             notes.push(format!("TBS FREE {}ch ({})", names.len(), names.join("、")));
         }
         Err(e) => {
@@ -158,6 +166,7 @@ fn run_refresh_inner(config_path: &Path) -> Result<(String, Arc<Config>)> {
             if !entries.is_empty() {
                 new_text = replace_section(&new_text, "YOUTUBE-NEWS", &entries)
                     .context("cannot replace YOUTUBE-NEWS section")?;
+                applied.push(("YOUTUBE-NEWS".to_string(), entries));
             }
             notes.push(format!(
                 "YouTube ニュース {}ch ({})",
@@ -177,8 +186,16 @@ fn run_refresh_inner(config_path: &Path) -> Result<(String, Arc<Config>)> {
     let _ = std::fs::remove_dir_all(&profile);
 
     if new_text != text {
-        std::fs::write(config_path, &new_text)
-            .with_context(|| format!("cannot write {}", config_path.display()))?;
+        // Re-read the file under the config write lock and re-apply
+        // the recorded sections to it: the GUI may have saved
+        // volume / audio mode while the refresh was fetching, and
+        // writing the stale `new_text` would silently clobber that.
+        // The whole re-read + merge + atomic write holds the lock,
+        // but the minutes-long fetch above did not.
+        let sections = applied;
+        Config::atomic_update(config_path, |current| {
+            apply_sections(current, &sections)
+        })?;
     }
     let config = Arc::new(Config::load_validated(config_path).context("cannot reload channels.toml")?);
     let mut summary = format!("チャンネル更新: {}", notes.join(" / "));
@@ -1221,6 +1238,21 @@ fn find_marker_line(text: &str, marker: &str, from: usize) -> Option<usize> {
     }
 }
 
+/// Re-apply recorded section replacements to freshly re-read
+/// text (the file may have changed since the refresh started: the
+/// GUI saves volume / audio mode while the refresh fetches). Only
+/// the marked sections are replaced; everything else is kept
+/// as-is. Fails (leaving the file untouched) when a marker is
+/// gone from the current file.
+fn apply_sections(text: &str, sections: &[(String, String)]) -> Result<String> {
+    let mut out = text.to_string();
+    for (name, entries) in sections {
+        out = replace_section(&out, name, entries)
+            .with_context(|| format!("cannot re-apply {name} section to changed channels.toml"))?;
+    }
+    Ok(out)
+}
+
 fn replace_section(text: &str, name: &str, entries: &str) -> Result<String> {
     let begin = format!("# BEGIN {name}");
     let end = format!("# END {name}");
@@ -1599,6 +1631,42 @@ mod tests {
         let out = replace_section(text, "ABEMA", "new\n").unwrap();
         assert_eq!(out, "a\n# BEGIN ABEMA\n\nnew\n# END ABEMA\nb\n");
         assert!(replace_section(text, "MISSING", "x").is_err());
+    }
+
+    #[test]
+    fn apply_sections_preserves_outside_edits() {
+        // The refresh fetched new ABEMA entries from the text it
+        // read at start; meanwhile the GUI saved volume = 0.50.
+        // Re-applying the sections to the current text must keep
+        // the volume change, not clobber it with the stale text.
+        let stale = "volume = 1.00\n# BEGIN ABEMA\nold\n# END ABEMA\n";
+        let current = "volume = 0.50\n# BEGIN ABEMA\nold\n# END ABEMA\n";
+        let sections = vec![("ABEMA".to_string(), "new\n".to_string())];
+        let out = apply_sections(current, &sections).unwrap();
+        assert_eq!(
+            out,
+            "volume = 0.50\n# BEGIN ABEMA\n\nnew\n# END ABEMA\n"
+        );
+        // Applying to the stale text gives the same section with
+        // the old volume (the caller re-reads, so this path is
+        // only a sanity check on the helper itself).
+        let out = apply_sections(stale, &sections).unwrap();
+        assert!(out.contains("volume = 1.00"), "{out}");
+        assert!(out.contains("new\n"), "{out}");
+    }
+
+    #[test]
+    fn apply_sections_fails_when_marker_gone() {
+        // The user deleted the section markers while the refresh
+        // was fetching: the merge must fail and leave the file
+        // untouched (atomic_update only writes on success).
+        let current = "volume = 0.50\n# no markers here\n";
+        let sections = vec![("ABEMA".to_string(), "new\n".to_string())];
+        let err = apply_sections(current, &sections).unwrap_err();
+        assert!(err.to_string().contains("ABEMA"), "{err:#}");
+        // No sections at all is a no-op.
+        let out = apply_sections(current, &[]).unwrap();
+        assert_eq!(out, current);
     }
 
     #[test]
