@@ -95,7 +95,7 @@ git push origin v0.7.1
 3. **Build wheel**：manylinux_2_28 コンテナ内で `libtvjp.so` をビルドし、
    cibuildwheel で manylinux wheel を作って auditwheel で検証する。
 4. **Create GitHub Release**：deb 2 件（`tvjp_X.Y.Z-1_amd64.deb`、
-   `tvjp-debug_X.Y.Z-1_all.deb`）+ wheel + `SHA256SUMS` を付けて
+   `tvjp-debug_X.Y.Z-1_amd64.deb`）+ wheel + `SHA256SUMS` を付けて
    GitHub Release を作成する。リリースノートは CHANGELOG.md の
    該当バージョンの節から抽出する。
 5. **Publish wheel to PyPI**：`PUBLISH_PYPI=true` の場合のみ実行する。

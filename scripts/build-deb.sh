@@ -70,9 +70,13 @@ fi
 BIN="$REPO/target/release/tvjp"
 LIB="$REPO/target/release/libtvjp_oneseg.so"
 LIBTVJP="$REPO/target/release/libtvjp.so"
+# host-present-probe is a workspace member (tools/host-present-probe),
+# so cargo build --workspace builds it; it ships in the tvjp-debug deb.
+PROBE="$REPO/target/release/host-present-probe"
 [ -x "$BIN" ] || { echo "error: $BIN not found (run without --skip-build)" >&2; exit 1; }
 [ -f "$LIB" ] || { echo "error: $LIB not found (cargo build --workspace is required)" >&2; exit 1; }
 [ -f "$LIBTVJP" ] || { echo "error: $LIBTVJP not found (cargo build --workspace is required)" >&2; exit 1; }
+[ -x "$PROBE" ] || { echo "error: $PROBE not found (cargo build --workspace is required)" >&2; exit 1; }
 # NOTE: chromedriver is NOT bundled in the .deb (2026-12-19 decision:
 # the browser version varies by environment, so a bundled driver may
 # not match the user's Chrome). The app downloads the matching driver
@@ -102,7 +106,13 @@ if [ "$libtvjp_home_count" -gt 0 ]; then
     strings "$LIBTVJP" | grep "/home/" | sort -u | head -5 >&2
     exit 1
 fi
-echo "   ok: no /home/... strings in tvjp / libtvjp_oneseg.so / libtvjp.so"
+probe_home_count="$(strings "$PROBE" | grep -c "/home/" || true)"
+if [ "$probe_home_count" -gt 0 ]; then
+    echo "error: $PROBE still contains /home/... strings ($probe_home_count)" >&2
+    strings "$PROBE" | grep "/home/" | sort -u | head -5 >&2
+    exit 1
+fi
+echo "   ok: no /home/... strings in tvjp / libtvjp_oneseg.so / libtvjp.so / host-present-probe"
 
 mkdir -p "$OUT"
 STAGE_TVJP="$OUT/stage-tvjp"
@@ -189,6 +199,7 @@ chmod 755 "$STAGE_TVJP/DEBIAN/postinst"
 # ---------------- tvjp-debug ----------------
 echo "-- stage tvjp-debug"
 install -Dm755 "$REPO/scripts/gui-debug.sh" "$STAGE_DEBUG/usr/bin/tvjp-gui-debug"
+install -Dm755 "$PROBE" "$STAGE_DEBUG/usr/bin/tvjp-host-present-probe"
 mkdir -p "$STAGE_DEBUG/usr/share/doc/tvjp-debug"
 cat > "$STAGE_DEBUG/usr/share/doc/tvjp-debug/README" <<'EOF'
 tvjp-debug — Xvfb-based agent debugging tools for TVJP
@@ -212,6 +223,21 @@ with the display:
                                          radio and checks the debug-state file
   tvjp-gui-debug dump [name]             collect screenshot + logs + processes + diagnostics into dumps/<ts>
 
+tvjp-host-present-probe measures the host Wayland compositor's
+commit -> presented latency with wp_presentation feedback. It opens a
+small animated window (320x240) on the host compositor and prints one
+CSV line per presented frame plus a latency summary (mean/p50/p95/max).
+On a GNOME Mutter desktop (1920x1080@60) this is about 50ms — 3 frames
+of fixed pipeline depth, independent of load. The window closes by
+itself when done:
+
+  tvjp-host-present-probe [--frames 1200]   default 1200 frames (~20s at 60Hz)
+
+Needs a Wayland compositor that supports wp_presentation (GNOME Mutter
+does). See tools/host-present-probe/README.md in the source repository
+for details (including vbl_logger.c, the DRM vblank logger used to
+correlate presentation timestamps with real vblanks).
+
 State lives under /tmp/tvjp-gui-debug/ (state, shots/, logs/, dumps/).
 
 The app itself also has diagnostics: `tvjp --diagnostics` prints
@@ -228,14 +254,16 @@ Package: tvjp-debug
 Version: $DEB_VERSION
 Section: devel
 Priority: optional
-Architecture: all
+Architecture: amd64
 Depends: tvjp, xvfb, maim, xdotool, x11-utils
 Maintainer: $MAINTAINER
 Homepage: $HOMEPAGE
-Description: Xvfb-based debugging tools for TVJP
+Description: Debugging tools for TVJP
  Agent debugging harness for TVJP: starts Xvfb, runs tvjp under it,
  takes screenshots, clicks with automatic frame-offset calibration,
- and collects diagnostics. See tvjp-gui-debug --help.
+ and collects diagnostics. See tvjp-gui-debug --help. Also ships
+ tvjp-host-present-probe, which measures the host Wayland compositor's
+ commit -> presented latency with wp_presentation feedback.
 EOF
 
 cat > "$STAGE_DEBUG/DEBIAN/copyright" <<EOF
@@ -260,18 +288,18 @@ find "$STAGE_TVJP" "$STAGE_DEBUG" -type f ! -perm /111 -exec chmod 644 {} +
 
 echo "-- dpkg-deb -b"
 dpkg-deb --root-owner-group -b "$STAGE_TVJP" "$OUT/tvjp_${DEB_VERSION}_amd64.deb"
-dpkg-deb --root-owner-group -b "$STAGE_DEBUG" "$OUT/tvjp-debug_${DEB_VERSION}_all.deb"
+dpkg-deb --root-owner-group -b "$STAGE_DEBUG" "$OUT/tvjp-debug_${DEB_VERSION}_amd64.deb"
 
 echo "-- verify: no personal paths / hostname in staged text files"
 # NOTE: the check uses the builder's own $HOME and hostname, so no
 # personal path or hostname literal appears in this script. Docs use
 # "$HOME" as a placeholder for the home dir, which the expanded $HOME
 # pattern does not match.
-if grep -rIn -e "$HOME" -e "$(hostname)" "$STAGE_TVJP" "$STAGE_DEBUG" --exclude="tvjp" --exclude="libtvjp_oneseg.so" --exclude="libtvjp.so" --exclude="tvjp-gui-debug" 2>/dev/null; then
+if grep -rIn -e "$HOME" -e "$(hostname)" "$STAGE_TVJP" "$STAGE_DEBUG" --exclude="tvjp" --exclude="libtvjp_oneseg.so" --exclude="libtvjp.so" --exclude="tvjp-gui-debug" --exclude="tvjp-host-present-probe" 2>/dev/null; then
     echo "error: personal paths found in staged files" >&2
     exit 1
 fi
 echo "   ok"
 
 ls -la "$OUT"/*.deb
-echo "done: $OUT/tvjp_${DEB_VERSION}_amd64.deb $OUT/tvjp-debug_${DEB_VERSION}_all.deb"
+echo "done: $OUT/tvjp_${DEB_VERSION}_amd64.deb $OUT/tvjp-debug_${DEB_VERSION}_amd64.deb"

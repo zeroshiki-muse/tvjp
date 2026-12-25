@@ -147,7 +147,7 @@ make uninstall   # PREFIX/DESTDIR を指定した場合は同じものを付け�
 ## deb パッケージ
 
 `scripts/build-deb.sh` でバイナリ deb を組み立てる
-(`tvjp_0.7.2-1_amd64.deb` と `tvjp-debug_0.7.2-1_all.deb` を `deb/` に作る。
+(`tvjp_0.7.2-1_amd64.deb` と `tvjp-debug_0.7.2-1_amd64.deb` を `deb/` に作る。
 deb ファイルは git 管理外)。PPA 向けのソースパッケージではなく、
 シンプルなバイナリ deb である。Rust の依存関係 (thirtyfour、eframe、
 tokio など) はビルド時に cargo が解決してバイナリに組み込むため、
@@ -189,8 +189,9 @@ deb 化では個別のパッケージ化は不要。PPA をやることになっ
     (Recommends ではない)。postinst は update-desktop-database と
     gtk-update-icon-cache (利用可能な場合)。ldconfig は不要
     (libtvjp_oneseg.so は dlopen で読み込むため、リンクはしない)。
-- `tvjp-debug` の内容 (Architecture: all、スクリプトだけのため):
+- `tvjp-debug` の内容 (Architecture: amd64。コンパイル済みのプローブバイナリを含むため all ではない):
   - `/usr/bin/tvjp-gui-debug` (scripts/gui-debug.sh のコピー)
+  - `/usr/bin/tvjp-host-present-probe` (tools/host-present-probe のバイナリ。ホスト Wayland コンポジタの commit→present 遅延を wp_presentation で測る。`--frames 1200` 既定で約 20 秒。実測では GNOME Mutter で平均約 50ms)
   - `/usr/share/doc/tvjp-debug/README` (簡単な使い方)
   - control: Depends は `tvjp, xvfb, maim, xdotool, x11-utils`。
 - CEF は既定で無効のため、CEF ランタイムも WidevineCdm も含めない。
