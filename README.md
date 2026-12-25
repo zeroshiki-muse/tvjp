@@ -103,6 +103,14 @@ Web チャンネル用の chromedriver は `make install` では入りません�
 (`~/.cache/selenium/chromedriver/linux64/<バージョン>/chromedriver`)。
 手動で `~/.local/bin/chromedriver` に置いたものが合えば、そちらが優先されます。
 
+ダウンロードした chromedriver のチェックサム検証は既定では行いません（展開後の
+`--version` によるメジャー確認のみ）。検証を有効にするには
+`TVJP_VERIFY_CHROMEDRIVER=1` を指定します。有効時は、ダウンロードした zip の
+サイズと MD5 を Google Cloud Storage が公開するオブジェクトのメタデータと照合し、
+zip の SHA-256 もログに記録します。不一致の場合はダウンロードを削除してエラーに
+します。なお Chrome for Testing は SHA-256 を公開していないため、SHA-256 自体との
+照合はできません（詳細は SPEC.md の「Webチャンネル」節を参照）。
+
 インストール後はアプリメニューから「TVJP - Television Viewer for Japanese
 Programs」を選んで起動できます。`~/.local/bin` が PATH に入っていない
 場合は、再ログインするか `~/.profile` を確認してください。

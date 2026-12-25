@@ -103,6 +103,15 @@ Chrome for Testing on first use
 If you manually place a matching one at `~/.local/bin/chromedriver`,
 that one takes precedence.
 
+Checksum verification of a downloaded chromedriver is off by default
+(only the major-version check via `--version` after extraction runs).
+Set `TVJP_VERIFY_CHROMEDRIVER=1` to enable it: the downloaded zip's
+size and MD5 are then checked against the object metadata Google
+Cloud Storage publishes for it, and the zip's SHA-256 is logged. On
+mismatch the download is deleted and an error is returned. Note that
+Chrome for Testing publishes no SHA-256, so the SHA-256 itself cannot
+be checked against a published value (see SPEC.md).
+
 After installation, you can launch the app from the app menu by choosing
 "TVJP - Television Viewer for Japanese Programs". If `~/.local/bin` is not
 in your PATH, log in again or check `~/.profile`.

@@ -59,6 +59,17 @@ anyhow = "1"
 ureq = "3"
 # Unzip a downloaded chromedriver (Chrome for Testing zip).
 zip = "9"
+# SHA-256 of a downloaded chromedriver zip, logged when opt-in
+# verification is on (see chrome.rs). Already a transitive
+# dependency (via lzma-rust2 <- zip); made direct here.
+sha2 = "0.11"
+# Base64 for comparing the MD5 Google Cloud Storage publishes for
+# a chromedriver zip (also already transitive).
+base64 = "0.23"
+# MD5 of a downloaded chromedriver zip, checked against Google
+# Cloud Storage object metadata when opt-in verification is on
+# (see chrome.rs). Pure Rust, no dependencies.
+md5 = "0.8"
 log = "0.4"
 env_logger = "0.11"
 # Selenium / WebDriver (real Google Chrome for DRM services).

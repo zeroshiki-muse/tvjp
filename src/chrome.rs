@@ -533,6 +533,162 @@ fn extract_chromedriver_zip(zip_bytes: &[u8], dest: &Path) -> Result<()> {
     Ok(())
 }
 
+
+/// Opt-in verification of a downloaded chromedriver zip.
+///
+/// Chrome for Testing publishes **no SHA-256** (or any checksum)
+/// in its JSON endpoints (`known-good-versions.json`,
+/// `known-good-versions-with-downloads.json`, the per-version
+/// `<version>.json` files, and the dashboard page itself list
+/// only `platform` + `url` per download -- verified live
+/// 2026-12-26), and there is no `.sha256` sidecar on the storage
+/// bucket. So the SHA-256 of the downloaded zip cannot be checked
+/// against a value Google publishes. Instead, when verification
+/// is enabled, the zip is checked against the object metadata
+/// Google Cloud Storage publishes for that exact object (public
+/// JSON API, no auth): the byte `size` and the `md5Hash`. The
+/// SHA-256 of the zip is still computed (with the already-present
+/// `sha2` crate) and logged, so the value is on record and can be
+/// compared against an independent source by hand.
+///
+/// Enable with `TVJP_VERIFY_CHROMEDRIVER=1` (`true`/`yes`/`on`
+/// also work; the old `TV_VIEWER_VERIFY_CHROMEDRIVER` name is
+/// accepted too). Default is off: existing behaviour is
+/// unchanged. Verification only runs on a fresh download -- a
+/// cached driver that passes the `--version` check is reused
+/// without re-downloading or re-verifying, as before. When the
+/// metadata cannot be fetched or has no usable fields, a warning
+/// is logged and the download continues unverified (a failing
+/// metadata endpoint must not brick downloads while the zip
+/// endpoint works). When the metadata *is* fetched and the size
+/// or MD5 disagrees, the download is rejected: `dest` is removed
+/// (if it exists) and `download_chromedriver` returns an error
+/// before anything is extracted or executed.
+pub fn verify_chromedriver_enabled() -> bool {
+    verify_enabled_from(
+        crate::config::env_var_fallback(
+            "TVJP_VERIFY_CHROMEDRIVER",
+            "TV_VIEWER_VERIFY_CHROMEDRIVER",
+        )
+        .as_deref(),
+    )
+}
+
+/// Parse an opt-in flag value: `1`/`true`/`yes`/`on`
+/// (case-insensitive, surrounding whitespace ignored) enable it;
+/// anything else (including unset) disables it. Pure, so tests
+/// can feed values without touching process environment.
+fn verify_enabled_from(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+/// Lowercase hex SHA-256 of `data`.
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Google Cloud Storage object metadata for one
+/// Chrome-for-Testing zip: the byte size and the base64 MD5 of
+/// the object as published by Google.
+struct GcsObjectMeta {
+    size: u64,
+    md5_base64: String,
+}
+
+/// Object-metadata URL for the chromedriver zip of `version`
+/// (linux64). The object name is
+/// `<version>/linux64/chromedriver-linux64.zip`, URL-encoded.
+fn gcs_chromedriver_object_url(version: &str) -> String {
+    format!(
+        "https://storage.googleapis.com/storage/v1/b/chrome-for-testing-public/o/{version}%2Flinux64%2Fchromedriver-linux64.zip"
+    )
+}
+
+/// Parse a Cloud Storage object-metadata document (`size` is a
+/// decimal string, `md5Hash` is base64). Pure, so tests can feed
+/// a sample. Returns None when a field is missing or malformed.
+fn parse_gcs_object_meta(doc: &serde_json::Value) -> Option<GcsObjectMeta> {
+    let size = doc.get("size")?.as_str()?.parse().ok()?;
+    let md5_base64 = doc.get("md5Hash")?.as_str()?.to_string();
+    Some(GcsObjectMeta { size, md5_base64 })
+}
+
+/// Fetch the Cloud Storage object metadata for the chromedriver
+/// zip of `version`. Returns None (with a warning) when the
+/// metadata cannot be fetched or parsed, so the caller can fall
+/// back to an unverified download.
+fn fetch_chromedriver_object_meta(agent: &ureq::Agent, version: &str) -> Option<GcsObjectMeta> {
+    let url = gcs_chromedriver_object_url(version);
+    let text = match agent.get(&url).call() {
+        Ok(resp) => match resp.into_body().read_to_string() {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!(
+                    "chrome: cannot read chromedriver object metadata for {version} ({e}); skipping checksum verification"
+                );
+                return None;
+            }
+        },
+        Err(e) => {
+            log::warn!(
+                "chrome: cannot fetch chromedriver object metadata for {version} ({e}); skipping checksum verification"
+            );
+            return None;
+        }
+    };
+    let doc: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(d) => d,
+        Err(e) => {
+            log::warn!(
+                "chrome: cannot parse chromedriver object metadata for {version} ({e}); skipping checksum verification"
+            );
+            return None;
+        }
+    };
+    match parse_gcs_object_meta(&doc) {
+        Some(m) => Some(m),
+        None => {
+            log::warn!(
+                "chrome: chromedriver object metadata for {version} has no size/md5Hash; skipping checksum verification"
+            );
+            None
+        }
+    }
+}
+
+/// Check downloaded zip bytes against the object Google
+/// published: byte size first, then MD5. A mismatch means the
+/// bytes are not the object Google published for this version
+/// (wrong / truncated / tampered download); the caller removes
+/// `dest` and fails before extracting or executing anything.
+fn verify_chromedriver_zip(zip_bytes: &[u8], meta: &GcsObjectMeta) -> Result<()> {
+    if zip_bytes.len() as u64 != meta.size {
+        anyhow::bail!(
+            "downloaded chromedriver zip is {} bytes, expected {} bytes (Google Cloud Storage metadata)",
+            zip_bytes.len(),
+            meta.size
+        );
+    }
+    use base64::Engine;
+    let actual = base64::engine::general_purpose::STANDARD.encode(md5::compute(zip_bytes).as_ref());
+    if actual != meta.md5_base64 {
+        anyhow::bail!(
+            "downloaded chromedriver zip MD5 mismatch: got {actual}, expected {} (Google Cloud Storage metadata)",
+            meta.md5_base64
+        );
+    }
+    Ok(())
+}
+
 /// Download the chromedriver matching `chrome_version` into the
 /// Selenium cache
 /// (`~/.cache/selenium/chromedriver/linux64/<version>/chromedriver`)
@@ -543,7 +699,10 @@ fn extract_chromedriver_zip(zip_bytes: &[u8], dest: &Path) -> Result<()> {
 /// publishes a driver for it. A cached binary for the resolved
 /// version is reused without any network access, and the
 /// downloaded binary is verified with `--version` before it is
-/// trusted.
+/// trusted. When `TVJP_VERIFY_CHROMEDRIVER=1`, the downloaded zip
+/// is also checked against the size and MD5 Google Cloud Storage
+/// publishes for it (see `verify_chromedriver_enabled`); a
+/// mismatch deletes the download and fails before extraction.
 fn download_chromedriver(chrome_version: &str, home: &Path) -> Result<PathBuf> {
     let build = chrome_version
         .split('.')
@@ -607,6 +766,29 @@ fn download_chromedriver(chrome_version: &str, home: &Path) -> Result<PathBuf> {
         .limit(64 * 1024 * 1024)
         .read_to_vec()
         .context("cannot read chromedriver download")?;
+    if verify_chromedriver_enabled() {
+        // Record the zip's SHA-256 (no published reference value
+        // exists to compare it against; see the doc comment on
+        // `verify_chromedriver_enabled`).
+        log::info!(
+            "chrome: downloaded chromedriver {resolved_version} zip sha256={}",
+            sha256_hex(&zip_bytes)
+        );
+        if let Some(meta) = fetch_chromedriver_object_meta(&agent, &resolved_version) {
+            if let Err(e) = verify_chromedriver_zip(&zip_bytes, &meta) {
+                let _ = std::fs::remove_file(&dest);
+                return Err(e).context(
+                    "downloaded chromedriver failed checksum verification; removed partial download",
+                );
+            }
+            log::info!(
+                "chrome: chromedriver {resolved_version} zip verified against Google Cloud Storage metadata ({} bytes, MD5 match)",
+                meta.size
+            );
+        }
+        // When the metadata is unavailable, the fetch already
+        // warned and the download continues unverified.
+    }
     extract_chromedriver_zip(&zip_bytes, &dest)?;
     let got = driver_version(&dest.to_string_lossy());
     if got.as_deref().and_then(major_of) != major_of(chrome_version) {
@@ -5204,11 +5386,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn verify_chromedriver_enabled_parses() {
+        assert!(verify_enabled_from(Some("1")));
+        assert!(verify_enabled_from(Some("true")));
+        assert!(verify_enabled_from(Some("TRUE")));
+        assert!(verify_enabled_from(Some(" yes ")));
+        assert!(verify_enabled_from(Some("on")));
+        assert!(!verify_enabled_from(None));
+        assert!(!verify_enabled_from(Some("")));
+        assert!(!verify_enabled_from(Some("0")));
+        assert!(!verify_enabled_from(Some("false")));
+        assert!(!verify_enabled_from(Some("no")));
+    }
+
+    #[test]
+    fn sha256_hex_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn gcs_object_meta_parses() {
+        let doc: serde_json::Value = serde_json::from_str(
+            r#"{"kind":"storage#object","name":"159.0.8154.59/linux64/chromedriver-linux64.zip","size":"14628376","md5Hash":"FId3YaMxImWF+/41jaSoPg==","crc32c":"W89xxg=="}"#,
+        )
+        .unwrap();
+        let meta = parse_gcs_object_meta(&doc).expect("size + md5Hash present");
+        assert_eq!(meta.size, 14_628_376);
+        assert_eq!(meta.md5_base64, "FId3YaMxImWF+/41jaSoPg==");
+        // Missing md5Hash / malformed size -> None.
+        let doc: serde_json::Value = serde_json::from_str(r#"{"size":"14628376"}"#).unwrap();
+        assert!(parse_gcs_object_meta(&doc).is_none());
+        let doc: serde_json::Value =
+            serde_json::from_str(r#"{"size":"not-a-number","md5Hash":"AAAA"}"#).unwrap();
+        assert!(parse_gcs_object_meta(&doc).is_none());
+    }
+
+    #[test]
+    fn verify_chromedriver_zip_matches_and_mismatches() {
+        // MD5("abc") = 900150983cd24fb0d6963f7d28e17f72, base64
+        // "kAFQmDzST7DWlj99KOF/cg==".
+        let meta = GcsObjectMeta {
+            size: 3,
+            md5_base64: "kAFQmDzST7DWlj99KOF/cg==".to_string(),
+        };
+        assert!(verify_chromedriver_zip(b"abc", &meta).is_ok());
+        // Wrong size.
+        let wrong_size = GcsObjectMeta {
+            size: 4,
+            md5_base64: meta.md5_base64.clone(),
+        };
+        assert!(verify_chromedriver_zip(b"abc", &wrong_size).is_err());
+        // Wrong MD5.
+        let wrong_md5 = GcsObjectMeta {
+            size: 3,
+            md5_base64: "AAAAAAAAAAAAAAAAAAAAAA==".to_string(),
+        };
+        assert!(verify_chromedriver_zip(b"abc", &wrong_md5).is_err());
+        // Wrong bytes (same size, different content).
+        assert!(verify_chromedriver_zip(b"abd", &meta).is_err());
+    }
+
     /// Real download smoke test (ignored: needs network). Downloads
     /// the chromedriver matching the installed browser into a
     /// throwaway HOME and checks the cached binary reports the
     /// right major. Run with:
     ///   cargo test --release -- --ignored download_chromedriver_live
+    /// To exercise the opt-in checksum verification path, run it
+    /// with TVJP_VERIFY_CHROMEDRIVER=1 in the environment.
     #[test]
     #[ignore]
     fn download_chromedriver_live() {

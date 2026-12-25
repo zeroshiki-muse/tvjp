@@ -109,6 +109,25 @@ make install   # ~/.local/bin に入る (sudo 不要)
 
 Web チャンネル用の chromedriver は `make install` でも deb でも入らない（2026-12-19 の方針変更：ブラウザのバージョンは環境で変わるため同梱しない）。インストール済みの Chrome に合うものを初回利用時に自動ダウンロードする（詳細は「Webチャンネル」の節を参照）。手動で用意する場合は `~/.local/bin/chromedriver` などに置くこと。
 
+ダウンロードした chromedriver zip の検証（3-2、opt-in）: 既定では検証は
+`--version` によるメジャー確認のみ。`TVJP_VERIFY_CHROMEDRIVER=1` を指定すると、
+ダウンロードした zip のサイズと MD5 を Google Cloud Storage のオブジェクト
+メタデータ（`storage/v1/b/chrome-for-testing-public/o/...`、認証不要）と照合し、
+zip の SHA-256 もログに記録する。不一致ならダウンロードを削除してエラーにする。
+メタデータが取得できない場合は warn を出して未検証のまま続行する（既存動作への
+フォールバック）。キャッシュ済みの正常なドライバがある場合は再ダウンロード・
+再検証しない。なお当初の想定（`known-good-versions.json` に各バイナリの sha256
+がある）は誤りだった。2026-12-26 に実測したところ、CFT の JSON エンドポイント
+（`known-good-versions.json` / `known-good-versions-with-downloads.json` /
+`last-known-good-versions-with-downloads.json` /
+`latest-patch-versions-per-build-with-downloads.json`）はいずれもダウンロードごとに
+`platform` と `url` しか含まず sha256 は 0 件で、ダッシュボードの HTML にもなく、
+`.sha256` サイドカーも存在しない。Google がその zip について公開している唯一の
+ハッシュが GCS オブジェクトメタデータの MD5（と CRC32C・サイズ）であるため、
+それによる照合を実装した。`TVJP_CHROMEDRIVER` 等で指定された任意パスの
+ドライバや、ブラウザバージョン不明時の無検査フォールバックは従来通り warn の
+ままで、厳格化しない。
+
 システム全体に入れる場合 (sudo が必要):
 
 ```sh
