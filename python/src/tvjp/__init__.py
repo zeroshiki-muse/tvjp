@@ -61,9 +61,11 @@ Example:
 """
 
 import ctypes
+import functools
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 __version__ = "0.7.2"
@@ -209,17 +211,41 @@ def _encode(text):
     return None if text is None else str(text).encode("utf-8")
 
 
+def _serialized(method):
+    """Serialize a Session method on the session lock.
+
+    A session's methods check ``_closed`` and then make a ctypes
+    call; without the lock, two threads could interleave the check
+    and the call (one stopping the session while the other is about
+    to use the handle). ``RLock`` (not ``Lock``) so ``__exit__`` /
+    ``__del__`` can call ``stop()`` from inside a locked method.
+    """
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class Session:
     """One headless playback session (see Tvjp.play).
 
-    Use as a context manager, or call stop() explicitly. A session
-    must be used from one thread at a time.
+    Use as a context manager, or call stop() explicitly. Methods
+    are serialized with an RLock (see ``_serialized``), so a session
+    is safe to use from several threads (one call at a time);
+    ``stop()`` is idempotent.
     """
 
     def __init__(self, lib, handle):
         self._lib = lib
         self._handle = handle
         self._closed = False
+        # Serializes all methods: the Rust side is thread-safe since
+        # the Arc-handle change, but the ``_closed`` check and the
+        # ctypes call must not interleave with another thread's
+        # ``stop()``.
+        self._lock = threading.RLock()
 
     def __enter__(self):
         return self
@@ -228,12 +254,14 @@ class Session:
         self.stop()
         return False
 
+    @_serialized
     def state(self):
         """Current playback state (running, current_url, last_error)."""
         if self._closed:
             raise TvjpError("session is closed")
         return self._lib._call(self._lib._lib.tvjp_play_state, self._handle)
 
+    @_serialized
     def video(self):
         """Main <video> state: exists, paused, muted, volume,
         current_time, duration, ready_state, width, height,
@@ -245,6 +273,7 @@ class Session:
         value = self._lib._call(self._lib._lib.tvjp_play_video, self._handle)
         return value.get("video")
 
+    @_serialized
     def pause(self):
         """Pause the main video; returns its state afterwards."""
         if self._closed:
@@ -252,6 +281,7 @@ class Session:
         value = self._lib._call(self._lib._lib.tvjp_play_pause, self._handle)
         return value.get("video")
 
+    @_serialized
     def resume(self):
         """Resume the main video; returns its state once the play
         promise settles. Some players refuse a bare ``play()``
@@ -262,6 +292,7 @@ class Session:
         value = self._lib._call(self._lib._lib.tvjp_play_resume, self._handle)
         return value.get("video")
 
+    @_serialized
     def mute(self, muted=True):
         """Mute (default) or unmute the main video; returns its
         state afterwards, with the actual ``muted`` value (a player
@@ -273,6 +304,7 @@ class Session:
         )
         return value.get("video")
 
+    @_serialized
     def volume(self, level):
         """Set the main video's volume (0.0-1.0, clamped); returns
         its state afterwards, with the actual ``volume``."""
@@ -283,6 +315,7 @@ class Session:
         )
         return value.get("video")
 
+    @_serialized
     def click_video(self):
         """Click the first <video> element (Selenium element click,
         the same gesture the DRM tests use). Returns True when a
@@ -297,6 +330,7 @@ class Session:
         )
         return bool(value.get("clicked"))
 
+    @_serialized
     def next(self):
         """Switch to the next web channel in this session's genre
         (the same genre list the GUI walks: 1seg first, then web,
@@ -311,12 +345,14 @@ class Session:
             raise TvjpError("session is closed")
         return self._lib._call(self._lib._lib.tvjp_play_next, self._handle)
 
+    @_serialized
     def prev(self):
         """Switch to the previous web channel (see next())."""
         if self._closed:
             raise TvjpError("session is closed")
         return self._lib._call(self._lib._lib.tvjp_play_prev, self._handle)
 
+    @_serialized
     def eval(self, script):
         """Run JavaScript in the page; returns the ``value`` field."""
         if self._closed:
@@ -326,6 +362,7 @@ class Session:
         )
         return value.get("value")
 
+    @_serialized
     def stop(self):
         if not self._closed:
             self._closed = True
