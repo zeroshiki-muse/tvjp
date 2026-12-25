@@ -86,7 +86,7 @@ fn channels(channels_arg: Option<&str>) -> Value {
             "error": "channels.toml not found (use --channels)",
         });
     };
-    let config = match Config::load(&path) {
+    let config = match Config::load_validated(&path) {
         Ok(c) => c,
         Err(e) => {
             return json!({

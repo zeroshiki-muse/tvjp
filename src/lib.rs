@@ -305,7 +305,7 @@ pub fn run() -> Result<()> {
     // system file is read-only, and the GUI writes back to it
     // (audio_mode, channel refresh).
     let cfg_path = Config::writable_config(&cfg_path);
-    let config = Arc::new(Config::load(&cfg_path)?);
+    let config = Arc::new(Config::load_validated(&cfg_path)?);
     // Hardware decoding: CLI flag wins, then channels.toml, then none.
     let hwaccel = hwaccel_arg
         .or_else(|| config.hwaccel.as_deref().and_then(HwAccel::from_str))
@@ -609,7 +609,7 @@ fn live_decode_mode(
 ) -> Result<()> {
     let cfg_path =
         Config::find_config(channels_arg).context("channels.toml not found (use --channels)")?;
-    let config = Arc::new(Config::load(&cfg_path)?);
+    let config = Arc::new(Config::load_validated(&cfg_path)?);
     let channel = config
         .channel(ch_id)
         .with_context(|| format!("channel {ch_id} not in channels.toml"))?
@@ -722,7 +722,7 @@ fn process_cpu_seconds() -> Option<f64> {
 fn live_test_mode(ch_id: &str, secs: f64, channels_arg: Option<&str>) -> Result<()> {
     let cfg_path =
         Config::find_config(channels_arg).context("channels.toml not found (use --channels)")?;
-    let config = Arc::new(Config::load(&cfg_path)?);
+    let config = Arc::new(Config::load_validated(&cfg_path)?);
     let channel = config
         .channel(ch_id)
         .with_context(|| format!("channel {ch_id} not in channels.toml"))?
@@ -820,7 +820,7 @@ fn sync_log_mode(
 ) -> Result<()> {
     let cfg_path =
         Config::find_config(channels_arg).context("channels.toml not found (use --channels)")?;
-    let config = Arc::new(Config::load(&cfg_path)?);
+    let config = Arc::new(Config::load_validated(&cfg_path)?);
     let channel = config
         .channel(ch_id)
         .with_context(|| format!("channel {ch_id} not in channels.toml"))?

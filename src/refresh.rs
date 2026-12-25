@@ -180,7 +180,7 @@ fn run_refresh_inner(config_path: &Path) -> Result<(String, Arc<Config>)> {
         std::fs::write(config_path, &new_text)
             .with_context(|| format!("cannot write {}", config_path.display()))?;
     }
-    let config = Arc::new(Config::load(config_path).context("cannot reload channels.toml")?);
+    let config = Arc::new(Config::load_validated(config_path).context("cannot reload channels.toml")?);
     let mut summary = format!("チャンネル更新: {}", notes.join(" / "));
     // Every section failed because the driver never came up (e.g. a
     // broken chromedriver): say so and point at the remedy instead

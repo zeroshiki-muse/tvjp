@@ -165,7 +165,7 @@ pub extern "C" fn tvjp_channels(channels_path: *const c_char) -> *mut c_char {
         let Some(path) = resolve_config_path(channels_path) else {
             return return_error("channels.toml not found (use --channels)");
         };
-        match Config::load(&path) {
+        match Config::load_validated(&path) {
             Ok(cfg) => return_json(json!({
                 "ok": true,
                 "path": path.to_string_lossy(),
@@ -290,7 +290,7 @@ pub extern "C" fn tvjp_channel(
         let Some(path) = resolve_config_path(channels_path) else {
             return return_error("channels.toml not found (use --channels)");
         };
-        let cfg = match Config::load(&path) {
+        let cfg = match Config::load_validated(&path) {
             Ok(c) => c,
             Err(e) => {
                 return return_error(&format!("cannot load {}: {e:#}", path.display()));
@@ -318,7 +318,7 @@ pub extern "C" fn tvjp_config(channels_path: *const c_char) -> *mut c_char {
         let Some(path) = resolve_config_path(channels_path) else {
             return return_error("channels.toml not found (use --channels)");
         };
-        match Config::load(&path) {
+        match Config::load_validated(&path) {
             Ok(cfg) => return_json(json!({
                 "ok": true,
                 "path": path.to_string_lossy(),
@@ -428,7 +428,7 @@ pub extern "C" fn tvjp_play_start(
             set_last_error("channels.toml not found (use --channels)");
             return std::ptr::null_mut();
         };
-        let cfg = match Config::load(&path) {
+        let cfg = match Config::load_validated(&path) {
             Ok(c) => c,
             Err(e) => {
                 set_last_error(&format!("cannot load {}: {e:#}", path.display()));
@@ -712,7 +712,7 @@ fn play_switch(
         .clone();
     // Reload the config: a refresh may have rewritten it since
     // the session started.
-    let cfg = Config::load(&s.channels_path).map_err(|e| {
+    let cfg = Config::load_validated(&s.channels_path).map_err(|e| {
         format!("cannot load {}: {e:#}", s.channels_path.display())
     })?;
     // Walk the genre list from the current channel (the same list

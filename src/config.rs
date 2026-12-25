@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioMode;
+use url::Url;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -286,6 +287,254 @@ impl Config {
         let text =
             fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
         toml::from_str(&text).context("cannot parse channels.toml")
+    }
+
+    /// Japanese terrestrial (UHF) band, with a margin: ch13
+    /// (470 MHz) to ch62 (770 MHz). A frequency outside this band
+    /// cannot be a real terrestrial channel, but it is only a
+    /// warning (Kimura, 2026-12-25): the channel stays usable.
+    const FREQ_MHZ_MIN: f64 = 470.0;
+    const FREQ_MHZ_MAX: f64 = 770.0;
+
+    /// |freq_correction_ppm| above this is almost certainly a typo
+    /// (the real dongle offset is ~75 ppm); it only warns.
+    const PPM_WARN_ABS: f64 = 1000.0;
+
+    /// |audio_delay_ms| above this (10 s) is almost certainly a
+    /// typo; it only warns.
+    const AUDIO_DELAY_WARN_MS: i64 = 10_000;
+
+    /// Valid guard intervals (ISDB-T cyclic prefix): 1/32, 1/16,
+    /// 1/8, 1/4.
+    const GUARD_INTERVALS: [f64; 4] = [0.03125, 0.0625, 0.125, 0.25];
+
+    /// Semantic validation of the loaded config: every value the
+    /// TOML parser accepts but the app cannot use as-is. Returns
+    /// warning strings; nothing here fails loading or disables a
+    /// channel (Kimura, 2026-12-25: warn only). Fixable values are
+    /// replaced with defaults by `sanitize()`; this stays pure so
+    /// the atomic-write re-parse check can use it too.
+    pub fn validate(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if !self.freq_correction_ppm.is_finite() {
+            warnings.push(format!(
+                "freq_correction_ppm {} is not finite",
+                self.freq_correction_ppm
+            ));
+        } else if self.freq_correction_ppm.abs() > Self::PPM_WARN_ABS {
+            warnings.push(format!(
+                "freq_correction_ppm {} is extreme (|ppm| > {}); tuned frequencies will be far off",
+                self.freq_correction_ppm, Self::PPM_WARN_ABS
+            ));
+        }
+        if !Self::GUARD_INTERVALS.contains(&self.guard_interval) {
+            warnings.push(format!(
+                "guard_interval {} is not one of 1/32, 1/16, 1/8, 1/4; rx1seg will reject it",
+                self.guard_interval
+            ));
+        }
+        if let Some(hw) = self.hwaccel.as_deref() {
+            // Same accepted spellings as HwAccel::from_str
+            // (player.rs); kept as a list here so validation does
+            // not depend on the player module.
+            let known = ["", "none", "software", "sw", "vaapi"];
+            if !known.contains(&hw.trim().to_ascii_lowercase().as_str()) {
+                warnings.push(format!(
+                    "unknown hwaccel {hw:?} in channels.toml, using none"
+                ));
+            }
+        }
+        if let Some(d) = self.audio_delay_ms {
+            if d.abs() > Self::AUDIO_DELAY_WARN_MS {
+                warnings.push(format!(
+                    "audio_delay_ms {d} is extreme (|delay| > {} ms); A/V sync will be far off",
+                    Self::AUDIO_DELAY_WARN_MS
+                ));
+            }
+        }
+        match self.audio_mode.as_deref() {
+            None => {}
+            Some(s) if AudioMode::from_str(s).is_some() => {}
+            Some(s) => warnings.push(format!(
+                "unknown audio_mode {s:?} in channels.toml, using stereo"
+            )),
+        }
+        match self.volume {
+            None => {}
+            Some(v) if !v.is_finite() => warnings.push(format!(
+                "volume {v} in channels.toml is not finite, using 1.0"
+            )),
+            Some(v) if !(0.0..=1.0).contains(&v) => warnings.push(format!(
+                "volume {v} in channels.toml out of range, clamping to 0.0-1.0"
+            )),
+            Some(_) => {}
+        }
+        // Duplicate channel ids: channel() / web_channel() return
+        // the first match, so later duplicates are silently
+        // unreachable. Ids are checked across both lists, so a web
+        // id colliding with a 1seg id warns too.
+        let mut seen: Vec<&str> = Vec::new();
+        for c in &self.channel {
+            if c.id.is_empty() {
+                warnings.push("1seg channel with an empty id".to_string());
+            } else if seen.contains(&c.id.as_str()) {
+                warnings.push(format!(
+                    "duplicate channel id {:?} (later entries are unreachable)",
+                    c.id
+                ));
+            } else {
+                seen.push(&c.id);
+            }
+            if !c.freq_mhz.is_finite() {
+                warnings.push(format!(
+                    "channel {} freq_mhz {} is not finite",
+                    c.id, c.freq_mhz
+                ));
+            } else if !(Self::FREQ_MHZ_MIN..=Self::FREQ_MHZ_MAX).contains(&c.freq_mhz) {
+                warnings.push(format!(
+                    "channel {} freq_mhz {} MHz is outside the terrestrial band {}-{} MHz",
+                    c.id, c.freq_mhz, Self::FREQ_MHZ_MIN, Self::FREQ_MHZ_MAX
+                ));
+            }
+            if c.freq_mhz.is_finite() && self.freq_correction_ppm.is_finite() {
+                let tuned = self.tuned_freq_hz(c);
+                if !tuned.is_finite() || tuned <= 0.0 {
+                    warnings.push(format!(
+                        "channel {} tuned frequency {tuned} Hz is not usable (freq_mhz {} x ppm {})",
+                        c.id, c.freq_mhz, self.freq_correction_ppm
+                    ));
+                }
+            }
+            if let Some(g) = c.genre.as_deref() {
+                if !GENRES.contains(&g) {
+                    warnings.push(format!(
+                        "channel {} has unknown genre {g:?}; it will not appear in any genre list",
+                        c.id
+                    ));
+                }
+            }
+        }
+        for w in &self.web {
+            if w.id.is_empty() {
+                warnings.push("web channel with an empty id".to_string());
+            } else if seen.contains(&w.id.as_str()) {
+                warnings.push(format!(
+                    "duplicate channel id {:?} (later entries are unreachable)",
+                    w.id
+                ));
+            } else {
+                seen.push(&w.id);
+            }
+            match Url::parse(&w.url) {
+                Ok(u) if u.scheme() == "http" || u.scheme() == "https" => {}
+                Ok(u) => warnings.push(format!(
+                    "web channel {} url {:?} has unsupported scheme {:?}; only http/https can be played",
+                    w.id, w.url, u.scheme()
+                )),
+                Err(e) => warnings.push(format!(
+                    "web channel {} url {:?} is not a valid URL: {e}",
+                    w.id, w.url
+                )),
+            }
+            if let Some(b) = w.backend.as_deref() {
+                if !["cef", "selenium-chrome", "servo"].contains(&b) {
+                    warnings.push(format!(
+                        "web channel {} has unknown backend {b:?}, using the default",
+                        w.id
+                    ));
+                }
+            }
+            if let Some(g) = w.genre.as_deref() {
+                if !GENRES.contains(&g) {
+                    warnings.push(format!(
+                        "web channel {} has unknown genre {g:?}; it will not appear in any genre list",
+                        w.id
+                    ));
+                }
+            }
+        }
+        warnings
+    }
+
+    /// Replace fixable invalid values with their defaults and
+    /// return the warnings (fixes + the remaining `validate()`
+    /// warnings). Values with no safe default (frequencies, ppm,
+    /// duplicate ids, URLs, genres, audio delay) are warned about
+    /// only and left untouched. Called right after `load` by
+    /// `load_validated`.
+    pub fn sanitize(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if !self.freq_correction_ppm.is_finite() {
+            warnings.push(format!(
+                "freq_correction_ppm {} is not finite, using {}",
+                self.freq_correction_ppm,
+                default_ppm()
+            ));
+            self.freq_correction_ppm = default_ppm();
+        }
+        if !Self::GUARD_INTERVALS.contains(&self.guard_interval) {
+            warnings.push(format!(
+                "guard_interval {} is not one of 1/32, 1/16, 1/8, 1/4, using {}",
+                self.guard_interval,
+                default_gi()
+            ));
+            self.guard_interval = default_gi();
+        }
+        if let Some(hw) = self.hwaccel.as_deref() {
+            let known = ["", "none", "software", "sw", "vaapi"];
+            if !known.contains(&hw.trim().to_ascii_lowercase().as_str()) {
+                warnings.push(format!(
+                    "unknown hwaccel {hw:?} in channels.toml, using none"
+                ));
+                self.hwaccel = None;
+            }
+        }
+        if let Some(s) = self.audio_mode.as_deref() {
+            if AudioMode::from_str(s).is_none() {
+                warnings.push(format!(
+                    "unknown audio_mode {s:?} in channels.toml, using stereo"
+                ));
+                self.audio_mode = None;
+            }
+        }
+        if let Some(v) = self.volume {
+            if !v.is_finite() {
+                warnings.push(format!(
+                    "volume {v} in channels.toml is not finite, using 1.0"
+                ));
+                self.volume = None;
+            } else if !(0.0..=1.0).contains(&v) {
+                let clamped = v.clamp(0.0, 1.0);
+                warnings.push(format!(
+                    "volume {v} in channels.toml out of range, clamped to {clamped}"
+                ));
+                self.volume = Some(clamped);
+            }
+        }
+        for w in &mut self.web {
+            if let Some(b) = w.backend.as_deref() {
+                if !["cef", "selenium-chrome", "servo"].contains(&b) {
+                    warnings.push(format!(
+                        "web channel {} has unknown backend {b:?}, using the default",
+                        w.id
+                    ));
+                    w.backend = None;
+                }
+            }
+        }
+        warnings.extend(self.validate());
+        warnings
+    }
+
+    /// Load and validate: `load` + `sanitize`, with each warning
+    /// logged. Startup paths use this; `load` stays the plain
+    /// parse for tests and the atomic-write re-parse check.
+    pub fn load_validated(path: &Path) -> Result<Self> {
+        let mut cfg = Self::load(path)?;
+        for w in cfg.sanitize() {
+            log::warn!("config {}: {w}", path.display());
+        }
+        Ok(cfg)
     }
 
     /// System-wide default channels.toml shipped by the .deb
@@ -945,5 +1194,173 @@ mod tests {
         let cfg: Config = toml::from_str(&cfg_text).unwrap();
         assert_eq!(cfg.volume, Some(1.0));
         assert_eq!(cfg.muted, Some(false));
+    }
+
+    #[test]
+    fn validate_clean_config_has_no_warnings() {
+        let cfg = neighbour_test_config();
+        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+    }
+
+    #[test]
+    fn validate_warns_on_bad_frequencies() {
+        let mut cfg = neighbour_test_config();
+        // NaN is a valid TOML float: it must warn, not panic, and
+        // must not silently become 0 Hz at the receiver.
+        cfg.channel[0].freq_mhz = f64::NAN;
+        let w = cfg.validate();
+        assert!(w.iter().any(|s| s.contains("ch18") && s.contains("not finite")), "{w:?}");
+        // Out of band, negative, and infinite all warn.
+        cfg.channel[0].freq_mhz = 100.0;
+        assert!(cfg.validate().iter().any(|s| s.contains("outside the terrestrial band")), "{:?}", cfg.validate());
+        cfg.channel[0].freq_mhz = -557.142857;
+        assert!(cfg.validate().iter().any(|s| s.contains("outside the terrestrial band")), "{:?}", cfg.validate());
+        cfg.channel[0].freq_mhz = f64::INFINITY;
+        assert!(cfg.validate().iter().any(|s| s.contains("not finite")), "{:?}", cfg.validate());
+        // A ppm so extreme the tuned frequency goes negative warns.
+        cfg.channel[0].freq_mhz = 557.142857;
+        cfg.freq_correction_ppm = -2_000_000.0;
+        assert!(cfg.validate().iter().any(|s| s.contains("tuned frequency")), "{:?}", cfg.validate());
+        // Non-finite ppm warns on its own.
+        cfg.freq_correction_ppm = f64::NAN;
+        assert!(cfg.validate().iter().any(|s| s.contains("freq_correction_ppm")), "{:?}", cfg.validate());
+    }
+
+    #[test]
+    fn validate_warns_on_bad_guard_interval_and_delay() {
+        let mut cfg = neighbour_test_config();
+        cfg.guard_interval = 0.5;
+        assert!(cfg.validate().iter().any(|s| s.contains("guard_interval")), "{:?}", cfg.validate());
+        for ok in [0.03125, 0.0625, 0.125, 0.25] {
+            cfg.guard_interval = ok;
+            assert!(!cfg.validate().iter().any(|s| s.contains("guard_interval")), "{:?}", cfg.validate());
+        }
+        cfg.guard_interval = 0.125;
+        cfg.audio_delay_ms = Some(60_000);
+        assert!(cfg.validate().iter().any(|s| s.contains("audio_delay_ms")), "{:?}", cfg.validate());
+        cfg.audio_delay_ms = Some(100);
+        assert!(!cfg.validate().iter().any(|s| s.contains("audio_delay_ms")), "{:?}", cfg.validate());
+    }
+
+    #[test]
+    fn validate_warns_on_duplicate_ids_and_bad_genre() {
+        let mut cfg = neighbour_test_config();
+        // Duplicate inside the 1seg list.
+        cfg.channel.push(Channel {
+            id: "ch27".to_string(),
+            name: "dup".to_string(),
+            freq_mhz: 557.142857,
+            genre: None,
+        });
+        assert!(cfg.validate().iter().any(|s| s.contains("duplicate channel id")), "{:?}", cfg.validate());
+        // Duplicate across the 1seg / web lists.
+        cfg.channel.pop();
+        cfg.web.push(WebChannel {
+            id: "ch27".to_string(),
+            name: "dup web".to_string(),
+            url: "https://example.com/".to_string(),
+            user_agent: None,
+            backend: None,
+            genre: None,
+            click_css: None,
+        });
+        assert!(cfg.validate().iter().any(|s| s.contains("duplicate channel id")), "{:?}", cfg.validate());
+        // Unknown genre (typo) warns on both kinds of channel.
+        cfg.web.pop();
+        cfg.channel[0].genre = Some("にゅーす".to_string());
+        cfg.web[0].genre = Some("newz".to_string());
+        let w = cfg.validate();
+        assert_eq!(w.iter().filter(|s| s.contains("unknown genre")).count(), 2, "{w:?}");
+    }
+
+    #[test]
+    fn validate_checks_web_urls_and_backends() {
+        let mut cfg = neighbour_test_config();
+        cfg.web[0].url = "not a url".to_string();
+        cfg.web[1].url = "ftp://example.com/x".to_string();
+        cfg.web[2].url = "https://example.com/ok".to_string();
+        cfg.web[2].backend = Some("bogus-backend".to_string());
+        let w = cfg.validate();
+        assert!(w.iter().any(|s| s.contains("abema-news") && s.contains("not a valid URL")), "{w:?}");
+        assert!(w.iter().any(|s| s.contains("nhkone") && s.contains("unsupported scheme")), "{w:?}");
+        assert!(w.iter().any(|s| s.contains("rchannel-47") && s.contains("unknown backend")), "{w:?}");
+        // http is fine, and so is a URL with a query string.
+        cfg.web[0].url = "http://example.com/".to_string();
+        cfg.web[1].url = "https://example.com/?a=b".to_string();
+        cfg.web[2].backend = Some("servo".to_string());
+        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+    }
+
+    #[test]
+    fn sanitize_fixes_fixable_values_and_warns_on_the_rest() {
+        let mut cfg = neighbour_test_config();
+        cfg.volume = Some(1.5);
+        cfg.audio_mode = Some("bogus".to_string());
+        cfg.guard_interval = 0.5;
+        cfg.hwaccel = Some("bogus".to_string());
+        cfg.web[0].backend = Some("bogus".to_string());
+        cfg.freq_correction_ppm = f64::NAN;
+        cfg.channel[0].freq_mhz = 100.0;
+        let w = cfg.sanitize();
+        assert_eq!(cfg.volume, Some(1.0));
+        assert_eq!(cfg.audio_mode, None);
+        assert_eq!(cfg.guard_interval, 0.125);
+        assert_eq!(cfg.hwaccel, None);
+        assert_eq!(cfg.web[0].backend, None);
+        assert_eq!(cfg.freq_correction_ppm, -75.0);
+        // The out-of-band frequency has no safe default: warned
+        // about, left untouched.
+        assert_eq!(cfg.channel[0].freq_mhz, 100.0);
+        assert!(w.iter().any(|s| s.contains("volume") && s.contains("clamped")), "{w:?}");
+        assert!(w.iter().any(|s| s.contains("audio_mode")), "{w:?}");
+        assert!(w.iter().any(|s| s.contains("guard_interval")), "{w:?}");
+        assert!(w.iter().any(|s| s.contains("hwaccel")), "{w:?}");
+        assert!(w.iter().any(|s| s.contains("backend")), "{w:?}");
+        assert!(w.iter().any(|s| s.contains("freq_correction_ppm")), "{w:?}");
+        assert!(w.iter().any(|s| s.contains("outside the terrestrial band")), "{w:?}");
+        // A second sanitize is a no-op for the fixed values.
+        let w2 = cfg.sanitize();
+        assert_eq!(w2.len(), 1, "{w2:?}");
+        assert!(w2[0].contains("outside the terrestrial band"));
+    }
+
+    #[test]
+    fn sanitize_non_finite_volume_becomes_default() {
+        let mut cfg = neighbour_test_config();
+        cfg.volume = Some(f32::NAN);
+        let w = cfg.sanitize();
+        assert_eq!(cfg.volume, None);
+        assert!(w.iter().any(|s| s.contains("volume") && s.contains("not finite")), "{w:?}");
+    }
+
+    #[test]
+    fn load_validated_loads_a_good_file() {
+        let s = Scratch::new("load_validated_good");
+        let p = s.cwd().join("channels.toml");
+        s.write(
+            &p,
+            "freq_correction_ppm = -75.0\nguard_interval = 0.125\n[[channel]]\nid = \"ch27\"\nname = \"NHK\"\nfreq_mhz = 557.142857\n[[web]]\nid = \"nhkone\"\nname = \"NHK ONE\"\nurl = \"https://plus.nhk.jp/\"\n",
+        );
+        let cfg = Config::load_validated(&p).unwrap();
+        assert_eq!(cfg.channel.len(), 1);
+        assert_eq!(cfg.web.len(), 1);
+        assert!(cfg.validate().is_empty());
+    }
+
+    #[test]
+    fn load_validated_sanitizes_a_bad_file_without_failing() {
+        let s = Scratch::new("load_validated_bad");
+        let p = s.cwd().join("channels.toml");
+        s.write(
+            &p,
+            "guard_interval = 0.5\nvolume = 1.5\n[[channel]]\nid = \"ch27\"\nname = \"NHK\"\nfreq_mhz = 999.0\n",
+        );
+        // Warn-only: loading still succeeds, fixable values are
+        // replaced, the out-of-band frequency is left as-is.
+        let cfg = Config::load_validated(&p).unwrap();
+        assert_eq!(cfg.guard_interval, 0.125);
+        assert_eq!(cfg.volume, Some(1.0));
+        assert_eq!(cfg.channel[0].freq_mhz, 999.0);
+        assert_eq!(cfg.validate().len(), 1);
     }
 }
