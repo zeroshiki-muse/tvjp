@@ -86,6 +86,38 @@ use config::Config;
 use player::{HwAccel, Player, PlayerEvent};
 use receiver::{Rx1segReceiver, Receiver};
 
+/// Upper bound (seconds) for the `--live-test` / `--sync-log` /
+/// `--live-decode` duration arguments. Live tests are short by
+/// design; anything longer is almost certainly a typo (e.g. `1e30`)
+/// and would otherwise keep the receiver running for hours.
+pub const MAX_LIVE_SECS: f64 = 3600.0;
+
+/// Parse a CLI duration in seconds: it must be a finite number,
+/// strictly positive, and at most `MAX_LIVE_SECS`.
+///
+/// Previously the three `--live-*` options parsed the value with a
+/// bare `str::parse::<f64>()` and fed it straight into
+/// `Duration::from_secs_f64`, which panics on NaN, infinities,
+/// negative values and values too large for a `Duration`
+/// (e.g. `tvjp --live-test ch27 NaN` panicked after starting the
+/// receiver). Centralising the check here makes all three options
+/// reject such input with a clean anyhow error instead.
+pub fn parse_secs(s: &str) -> Result<f64> {
+    let secs: f64 = s
+        .parse()
+        .with_context(|| format!("invalid number for seconds: {s:?}"))?;
+    if !secs.is_finite() {
+        anyhow::bail!("seconds must be finite, got {s:?}");
+    }
+    if secs <= 0.0 {
+        anyhow::bail!("seconds must be greater than 0, got {secs}");
+    }
+    if secs > MAX_LIVE_SECS {
+        anyhow::bail!("seconds must be at most {MAX_LIVE_SECS}, got {secs}");
+    }
+    Ok(secs)
+}
+
 pub fn run() -> Result<()> {
     // CEF helper processes (renderer, GPU, ...) re-exec this binary:
     // run them and exit before doing anything else.
@@ -129,8 +161,14 @@ pub fn run() -> Result<()> {
                         .clone(),
                 );
                 if let Some(next) = args.get(i + 1) {
-                    if let Ok(secs) = next.parse::<f64>() {
-                        live_secs = secs;
+                    // A following token is a seconds value unless it
+                    // looks like another flag (e.g. `--web ...`).
+                    // A token that parses as a number is always a
+                    // seconds value, even when negative (`-5`).
+                    if !next.starts_with('-') || next.parse::<f64>().is_ok() {
+                        live_secs = parse_secs(next).with_context(|| {
+                            format!("bad --live-test seconds value: {next:?}")
+                        })?;
                         i += 1;
                     }
                 }
@@ -171,8 +209,14 @@ pub fn run() -> Result<()> {
                         .clone(),
                 );
                 if let Some(next) = args.get(i + 1) {
-                    if let Ok(secs) = next.parse::<f64>() {
-                        live_secs = secs;
+                    // A following token is a seconds value unless it
+                    // looks like another flag (e.g. `--web ...`).
+                    // A token that parses as a number is always a
+                    // seconds value, even when negative (`-5`).
+                    if !next.starts_with('-') || next.parse::<f64>().is_ok() {
+                        live_secs = parse_secs(next).with_context(|| {
+                            format!("bad --sync-log seconds value: {next:?}")
+                        })?;
                         i += 1;
                     }
                 }
@@ -185,8 +229,14 @@ pub fn run() -> Result<()> {
                         .clone(),
                 );
                 if let Some(next) = args.get(i + 1) {
-                    if let Ok(secs) = next.parse::<f64>() {
-                        live_secs = secs;
+                    // A following token is a seconds value unless it
+                    // looks like another flag (e.g. `--web ...`).
+                    // A token that parses as a number is always a
+                    // seconds value, even when negative (`-5`).
+                    if !next.starts_with('-') || next.parse::<f64>().is_ok() {
+                        live_secs = parse_secs(next).with_context(|| {
+                            format!("bad --live-decode seconds value: {next:?}")
+                        })?;
                         i += 1;
                     }
                 }
@@ -1029,4 +1079,59 @@ fn sync_log_mode(
         1000.0 * qmax as f64 / rate
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_secs_accepts_positive_values() {
+        assert_eq!(parse_secs("20").unwrap(), 20.0);
+        assert_eq!(parse_secs("0.5").unwrap(), 0.5);
+        assert_eq!(parse_secs("3600").unwrap(), 3600.0);
+        assert_eq!(parse_secs("1e2").unwrap(), 100.0);
+    }
+
+    #[test]
+    fn parse_secs_rejects_zero() {
+        assert!(parse_secs("0").is_err());
+        assert!(parse_secs("0.0").is_err());
+    }
+
+    #[test]
+    fn parse_secs_rejects_negative() {
+        assert!(parse_secs("-5").is_err());
+        assert!(parse_secs("-0.5").is_err());
+    }
+
+    #[test]
+    fn parse_secs_rejects_non_finite() {
+        for s in ["NaN", "nan", "inf", "-inf", "infinity", "Infinity"] {
+            assert!(parse_secs(s).is_err(), "{s} should be rejected");
+        }
+    }
+
+    #[test]
+    fn parse_secs_rejects_huge_values() {
+        assert!(parse_secs("3600.1").is_err());
+        assert!(parse_secs("1e30").is_err());
+    }
+
+    #[test]
+    fn parse_secs_rejects_non_numeric() {
+        for s in ["abc", "", "20s", "1,000"] {
+            assert!(parse_secs(s).is_err(), "{s:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn parse_secs_error_messages_name_the_value() {
+        let err = parse_secs("NaN").unwrap_err().to_string();
+        assert!(err.contains("NaN"), "{err}");
+        let err = parse_secs("-5").unwrap_err().to_string();
+        assert!(err.contains("-5"), "{err}");
+        let err = parse_secs("1e30").unwrap_err().to_string();
+        assert!(err.contains("3600"), "{err}");
+    }
 }
