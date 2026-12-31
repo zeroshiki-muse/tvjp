@@ -43,7 +43,10 @@ servo = []
 # Wayland compositor for Chrome, used on Wayland desktops where the
 # X11 window-follow cannot work. Default since 0.6.0 (opt out with
 # `cargo build --no-default-features`); cef/servo stay opt-in.
-wayland = ["dep:wayland-server", "dep:wayland-protocols", "dep:xkbcommon"]
+# The host passthrough client (src/wayland_host.rs) also needs the
+# client side of wayland-protocols plus wayland-client (foreign
+# display) and raw-window-handle (winit's window/display).
+wayland = ["dep:wayland-server", "dep:wayland-protocols", "dep:xkbcommon", "dep:wayland-client", "dep:raw-window-handle"]
 # Profiling instrumentation (Tracy zones + frame marks, see
 # src/instrument.rs). Opt-in; the default build is unaffected.
 # Enable with `cargo build --features instrument`.
@@ -95,8 +98,17 @@ zbus = { version = "5", features = ["tokio"] }
 wayland-server = { version = "0.31", optional = true }
 # staging: wp_cursor_shape_manager_v1 (cursor-shape-v1); unstable:
 # zwp_text_input_manager_v3 (text-input-v3). Both are server-side
-# only here (see src/wayland_embed.rs).
-wayland-protocols = { version = "0.32", features = ["server", "staging", "unstable"], optional = true }
+# only here (see src/wayland_embed.rs). `client` is for the host
+# passthrough client (src/wayland_host.rs): zwp_linux_dmabuf_v1,
+# wp_viewporter, wp_presentation_time client bindings.
+wayland-protocols = { version = "0.32", features = ["server", "client", "staging", "unstable"], optional = true }
+# Host Wayland client for dmabuf passthrough (feature `wayland`
+# only): attaches to winit's display via from_foreign_display.
+# `system` selects the libwayland backend (same as winit).
+wayland-client = { version = "0.31", optional = true, features = ["system"] }
+# Raw window/display handles for the host passthrough client
+# (feature `wayland` only): winit's wl_display / wl_surface.
+raw-window-handle = { version = "0.6", optional = true }
 # XKB keymap for the embedded server's wl_keyboard (libxkbcommon).
 xkbcommon = { version = "0.9", optional = true }
 

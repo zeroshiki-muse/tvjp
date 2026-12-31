@@ -926,6 +926,39 @@ Servo バックエンドは、コードは残してあるが既定のビルド�
   Chrome が GPU バッファを使うようになったこと (shm コピー経路の
   削減) と、遅れの安定化にある。遅れ自体の改善は GUI 側の描画周期の
   短縮 (dmabuf 直結・部分更新等) が次の課題。
+  dmabuf パススルー (2026-12-31): 上の「dmabuf 直結」を実装した。
+  Embedded Wayland Server は toplevel の dmabuf commit を EGL 読み戻
+  しせず、記述子 (`DmabufDesc`：fd を dup したプレーン記述・寸法・
+  フォーマット・y_invert) として公開する (`set_passthrough_consumer`
+  が有効な間のみ。無効なら従来の同期 EGL 読み戻し)。GUI は新しい
+  ホスト側クライアント (`src/wayland_host.rs`) でホストの
+  zwp_linux_dmabuf_v1 (v4 必須)・wl_subcompositor・wp_viewporter に
+  接続し、記述子をホスト wl_buffer に import して tvjp ウィンドウの
+  wl_subsurface に attach する (viewport でタイル矩形に合わせる)。
+  サーバー側はコンポジットも CPU コピーもせず、web タイルの egui
+  テクスチャアップロードもなくなる。ホストが提示し終えたバッファは
+  `release_presented(serial)` で Chrome に返す (frame callback の
+  done は commit 時に即送る。提示まで遅らせると Chrome の BeginFrame
+  ペーシングが止まる)。提示済み serial より古い未提示 serial も同時
+  に解放する (プローブは約 1ms 間隔で最新記述子だけをデコードする
+  ため、中間 serial を放置すると Chrome の 3 バッファプールが詰ま
+  る)。未解放ホルダの上限は 2。フォールバック：`TVJP_DMABUF_
+  PASSTHROUGH=0`、ホストが linux-dmabuf v4 を出さない場合、present
+  失敗時。`latest_frame()` は記述子を呼び出し元スレッドで遅延読み
+  戻しするので、フォールバックとプローブは従来通り動く。wl_shm
+  クライアントは dmabuf がないため従来通りテクスチャ。1seg タイルは
+  従来通り egui テクスチャ (web タイルのみパススルー)。サブサーフェ
+  スには空の input region を設定し、クリック／ホバーを親 (egui) に
+  通す。プローブ (6 回 × 20 秒、低負荷)：before (読み戻し) 平均
+  24.7/24.3/24.3ms、after (パススルー) 平均 21.4〜21.8ms、p95
+  23.8〜24.5ms、表示 fps 57.1 — 約 3ms 改善。ただし厳しい閾値では
+  全ラン LAG PRESENT のままで、残る ~21ms は GUI の描画周期・パイ
+  プライン遅延。GUI 確認 (nested weston＋cage、v4)：パススルーで
+  動画が正しいサイズ・位置に表示され、F11 フルスクリーン切替でサブ
+  サーフェスも追従。クリックはパススルー経由では未検証 (cage を
+  weston 内で動かす環境ではポインタ入力がクライアントに届かず、
+  フォールバックでも UI のクリックが効かないため。weston 直結の
+  フォールバックではクリック動作を確認。実デスクトップで要確認)。
   計測コード (2026-12-26、instrument feature、Tracy)：
   GUI の logic()+draw 周期 (~25ms) の内訳を測るため、`instrument`
   feature を追加した (`cargo build --features instrument` で有効化。
