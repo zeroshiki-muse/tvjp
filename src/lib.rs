@@ -27,6 +27,7 @@ pub mod app;
 pub mod audio;
 pub mod chrome;
 pub mod config;
+pub mod cursor_idle;
 pub mod diagnostics;
 pub mod instrument;
 pub mod mpris;
