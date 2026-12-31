@@ -4093,6 +4093,11 @@ async fn create_session(
     // Hide the automation flag so sites see a normal Chrome
     // (navigator.webdriver would otherwise be true).
     caps.add_arg("--disable-blink-features=AutomationControlled")?;
+    // Disable Chrome's own hardware-media-key handling: otherwise
+    // Chrome registers its own MPRIS player (org.mpris.MediaPlayer2.chrome.*)
+    // alongside tvjp's (org.mpris.MediaPlayer2.tvjp), so media-key
+    // controls show up twice in the desktop's media player UI.
+    caps.add_arg("--disable-features=HardwareMediaKeyHandling")?;
     // Hide the "Chrome is being controlled by automated test software"
     // infobar: exclude the enable-automation switch (the Python
     // equivalent is options.add_experimental_option("excludeSwitches",
