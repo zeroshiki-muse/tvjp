@@ -151,6 +151,24 @@ pub struct ViewerApp {
     web_texture: Option<egui::TextureHandle>,
     web_size: (u32, u32),
     web_frame_serial: u64,
+    /// Host-side dmabuf passthrough client (wayland only): forwards
+    /// Chrome's dmabuf descriptors to a wl_subsurface of the tvjp
+    /// window, so the video shows without a CPU readback or an
+    /// egui texture upload. None = not available (not Wayland, or
+    /// the host lacks a required global) or dropped after an
+    /// import failure; the video then goes through the texture
+    /// path. See `src/wayland_host.rs`.
+    #[cfg(feature = "wayland")]
+    host_passthrough: Option<crate::wayland_host::HostPassthrough>,
+    /// Whether the host passthrough client was already attempted
+    /// (do not retry every frame after a failure).
+    #[cfg(feature = "wayland")]
+    host_passthrough_tried: bool,
+    /// The video is currently shown by the host subsurface (not
+    /// by the `web` texture). `show_web_video_wayland` then draws
+    /// only the tile backdrop and forwards input.
+    #[cfg(feature = "wayland")]
+    web_passthrough_active: bool,
     /// Mouse buttons held down over the web tile (primary, secondary,
     /// middle) — for click edge detection when forwarding to CEF.
     web_mouse_down: [bool; 3],
@@ -385,6 +403,12 @@ impl ViewerApp {
             web_texture: None,
             web_size: (0, 0),
             web_frame_serial: 0,
+            #[cfg(feature = "wayland")]
+            host_passthrough: None,
+            #[cfg(feature = "wayland")]
+            host_passthrough_tried: false,
+            #[cfg(feature = "wayland")]
+            web_passthrough_active: false,
             web_mouse_down: [false; 3],
             stream_info: None,
             service_info: ServiceInfo::default(),
@@ -1636,9 +1660,40 @@ impl ViewerApp {
     /// after a resize the old frame may still letterbox by a few
     /// pixels; the input mapping still goes through `web_paint_rect`,
     /// so clicks stay correct until the new frame arrives.
+    /// Hide the host passthrough subsurface, if any, and mark the
+    /// video as not-passthrough (the texture path takes over).
+    /// (Only compiled with the `wayland` feature.)
+    #[cfg(feature = "wayland")]
+    fn hide_host_passthrough(&mut self) {
+        if let Some(host) = self.host_passthrough.as_mut() {
+            host.hide();
+        }
+        self.web_passthrough_active = false;
+    }
+
     #[cfg(feature = "wayland")]
     fn show_web_video_wayland(&mut self, ui: &mut egui::Ui) {
         let tile_rect = self.web_tile_rect(ui);
+        if self.web_passthrough_active {
+            // The video is shown by the host subsurface above this
+            // tile: paint only a dark backdrop (letterbox area) and
+            // keep the tile rect + input forwarding exactly as in
+            // the texture path, so clicks keep working.
+            ui.painter()
+                .rect_filled(tile_rect, 0.0, egui::Color32::BLACK);
+            let paint_rect = self.web_paint_rect(tile_rect.size(), tile_rect);
+            if let Some(host) = self.host_passthrough.as_mut() {
+                host.set_geometry(
+                    paint_rect.min.x as i32,
+                    paint_rect.min.y as i32,
+                    paint_rect.width() as i32,
+                    paint_rect.height() as i32,
+                );
+            }
+            self.chrome_tile_rect = Some(tile_rect);
+            self.forward_web_input(ui, paint_rect);
+            return;
+        }
         let Some(tex) = self.web_texture.clone() else {
             // No frame yet, but the tile rect is already needed
             // (pending navigate + server configure).
@@ -2770,7 +2825,11 @@ impl Drop for ViewerApp {
 }
 
 impl eframe::App for ViewerApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // `frame` is only used by the Wayland passthrough client
+        // below; without that feature it is unused.
+        #[cfg(not(feature = "wayland"))]
+        let _ = frame;
         crate::instrument::frame_mark();
         crate::zone!("logic");
         // A termination signal (SIGTERM/SIGINT/SIGHUP) asked for a
@@ -2839,24 +2898,131 @@ impl eframe::App for ViewerApp {
             crate::zone!("tex_upload");
             #[cfg(feature = "wayland")]
             if let Some(server) = self.chrome.as_ref().and_then(|c| c.embedded_server()) {
-                if let Some((w, h, rgba, serial)) = server.latest_frame(self.web_frame_serial) {
-                    self.web_frame_serial = serial;
-                    let image = egui::ColorImage::from_rgba_unmultiplied(
-                        [w as usize, h as usize],
-                        &rgba,
-                    );
-                    let same_size =
-                        self.web_texture.is_some() && self.web_size == (w, h);
-                    if same_size {
-                        if let Some(tex) = self.web_texture.as_mut() {
-                            tex.set(image, egui::TextureOptions::default());
+                // Lazily attach the host passthrough client (once):
+                // it forwards Chrome's dmabuf descriptors to a
+                // wl_subsurface of this window, so the video shows
+                // with no CPU readback and no texture upload.
+                // Disabled with TVJP_DMABUF_PASSTHROUGH=0 (old
+                // texture path).
+                if !self.host_passthrough_tried {
+                    self.host_passthrough_tried = true;
+                    let disabled = std::env::var("TVJP_DMABUF_PASSTHROUGH")
+                        .map(|v| v == "0")
+                        .unwrap_or(false);
+                    if !disabled {
+                        match crate::wayland_host::HostPassthrough::try_new(frame) {
+                            Ok(host) => {
+                                log::info!("[wl] dmabuf passthrough active (host subsurface)");
+                                server.set_passthrough_consumer(true);
+                                self.host_passthrough = Some(host);
+                            }
+                            Err(e) => {
+                                log::info!(
+                                    "[wl] dmabuf passthrough unavailable: {e} (texture path)"
+                                );
+                            }
                         }
-                    } else {
-                        self.web_size = (w, h);
-                        self.web_texture =
-                            Some(ctx.load_texture("web", image, egui::TextureOptions::default()));
                     }
                 }
+                // Drain host-side completions first: released
+                // buffers go back to Chrome, failed creations drop
+                // the client (the next frame goes through the
+                // texture path), timed-out buffers are released
+                // anyway so Chrome's pool cannot stall.
+                let mut drop_host = false;
+                if let Some(host) = self.host_passthrough.as_mut() {
+                    for serial in host.take_released() {
+                        server.release_presented(serial);
+                    }
+                    for serial in host.take_failed() {
+                        log::warn!(
+                            "[wl] host dmabuf import failed for serial {serial} (texture fallback)"
+                        );
+                        server.release_presented(serial);
+                        drop_host = true;
+                    }
+                    for serial in host.take_timed_out(Duration::from_millis(500)) {
+                        server.release_presented(serial);
+                    }
+                    if let Some(e) = host.error() {
+                        log::warn!("[wl] host passthrough error: {e} (texture fallback)");
+                        drop_host = true;
+                    }
+                    // Attach any buffers whose creation completed.
+                    host.poll_created();
+                }
+                if drop_host {
+                    self.host_passthrough = None;
+                    server.set_passthrough_consumer(false);
+                    self.web_passthrough_active = false;
+                }
+                // Passthrough path: forward the descriptor to the
+                // host subsurface at the painted tile rect. The
+                // paint rect is computed before borrowing the
+                // host client (it needs `&self`).
+                let mut presented = false;
+                if let Some(tile) = self.chrome_tile_rect {
+                    let paint = self.web_paint_rect(tile.size(), tile);
+                    if let Some(host) = self.host_passthrough.as_mut() {
+                        if let Some(desc) = server.latest_dmabuf(self.web_frame_serial) {
+                            self.web_size = (desc.width, desc.height);
+                            match host.present(
+                                &desc,
+                                paint.min.x as i32,
+                                paint.min.y as i32,
+                                paint.width() as i32,
+                                paint.height() as i32,
+                            ) {
+                                Ok(()) => {
+                                    self.web_frame_serial = desc.serial;
+                                    self.web_passthrough_active = true;
+                                    presented = true;
+                                    if self.loading {
+                                        self.loading = false;
+                                    }
+                                }
+                                Err(e) => {
+                                    log::warn!("[wl] host present failed: {e} (texture fallback)");
+                                    self.host_passthrough = None;
+                                    server.set_passthrough_consumer(false);
+                                    self.web_passthrough_active = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !presented {
+                    if let Some((w, h, rgba, serial)) =
+                        server.latest_frame(self.web_frame_serial)
+                    {
+                        // Texture path (shm frame, or a dmabuf
+                        // frame read back lazily): hide the
+                        // subsurface so it cannot cover the tile
+                        // with a stale frame.
+                        self.hide_host_passthrough();
+                        self.web_frame_serial = serial;
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize],
+                            &rgba,
+                        );
+                        let same_size =
+                            self.web_texture.is_some() && self.web_size == (w, h);
+                        if same_size {
+                            if let Some(tex) = self.web_texture.as_mut() {
+                                tex.set(image, egui::TextureOptions::default());
+                            }
+                        } else {
+                            self.web_size = (w, h);
+                            self.web_texture =
+                                Some(ctx.load_texture("web", image, egui::TextureOptions::default()));
+                        }
+                    }
+                }
+            } else {
+                // No embedded server (backend not started / dead):
+                // hide the subsurface so no stale frame covers
+                // the tile.
+                self.hide_host_passthrough();
             }
             #[cfg(feature = "cef")]
             if let Some(web) = &self.web {
@@ -2892,6 +3058,13 @@ impl eframe::App for ViewerApp {
                     }
                 }
             }
+        }
+        // Not showing a web tile (1seg, no channel, or a
+        // separate-window backend): hide the host subsurface so
+        // no stale video frame covers the tile.
+        #[cfg(feature = "wayland")]
+        if self.current_web.is_none() || self.is_external_window_channel() {
+            self.hide_host_passthrough();
         }
         // Chrome backend: surface driver errors in the status line
         // (navigation / session failures happen async on the driver

@@ -39,6 +39,8 @@ pub mod servo;
 pub mod web;
 #[cfg(feature = "wayland")]
 pub mod wayland_embed;
+#[cfg(feature = "wayland")]
+pub mod wayland_host;
 pub mod xwin;
 
 /// C ABI for the shared library (see `ffi.rs`): the stable

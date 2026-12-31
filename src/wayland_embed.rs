@@ -25,10 +25,19 @@
 //! window handling and the pixels move from X11 to Wayland.
 //!
 //! Protocols offered (the minimum Chrome needs): wl_compositor,
-//! wl_shm, zwp_linux_dmabuf_v1 (dmabuf: Chrome's GPU buffers are
-//! imported through a surfaceless EGL context and read back to
-//! RGBA — see `DmabufReader`; wl_shm stays as the fallback for
-//! clients without dmabuf), wl_output, wl_seat (pointer +
+//! wl_shm, zwp_linux_dmabuf_v1 (dmabuf: with a passthrough
+//! consumer attached (see `DmabufDesc` and
+//! `EmbeddedServer::set_passthrough_consumer`), Chrome's GPU
+//! buffers are published as descriptors for zero-copy forwarding
+//! to a host wl_subsurface (`src/wayland_host.rs`) instead of
+//! being read back to RGBA — the server does no compositing and
+//! no CPU copy in that mode. Without a consumer, or for wl_shm,
+//! the old path applies: dmabuf buffers are imported through a
+//! surfaceless EGL context and read back to RGBA (see
+//! `DmabufReader`), wl_shm buffers are read from the pool mmap;
+//! `latest_frame()` also lazily reads a published descriptor back
+//! on the caller's thread, so the frame-lag probe and the GUI
+//! fallback keep working in passthrough mode), wl_output, wl_seat (pointer +
 //! keyboard), xdg_shell, wl_subcompositor, wl_data_device_manager
 //! (clipboard: Chrome can set a selection and receive a
 //! host-clipboard offer),
@@ -66,7 +75,11 @@
 //!
 //! The server runs on its own thread; the GUI polls
 //! `latest_frame(serial)` and uploads new frames to the `web`
-//! texture (the same slot the CEF backend uses). The socket lives
+//! texture (the same slot the CEF backend uses), or — when the
+//! host passthrough client is active — polls
+//! `latest_dmabuf(serial)` and forwards the descriptor to the
+//! host subsurface instead, with no texture upload at all. The
+//! socket lives
 //! in $XDG_RUNTIME_DIR as `tvjp-wayland-<pid>` (falling back to
 //! `/run/user/<uid>` when XDG_RUNTIME_DIR is unset, e.g. over SSH).
 //! The X11 path is untouched: this module is only used when
@@ -142,9 +155,84 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
+/// One plane of a published dmabuf frame: the fd is duplicated at
+/// publish time, so the descriptor stays valid for a lazy readback
+/// (probe / GUI fallback) even after the server releases the
+/// Chrome buffer it came from.
+#[derive(Debug)]
+pub struct DmabufPlaneDesc {
+    pub fd: OwnedFd,
+    pub plane_idx: u32,
+    pub offset: u32,
+    pub stride: u32,
+    pub modifier: u64,
+}
+
+/// A Chrome dmabuf buffer published for zero-copy forwarding
+/// (see `src/wayland_host.rs`): the host-side passthrough client
+/// re-imports these fds through the host compositor's
+/// zwp_linux_dmabuf_v1 and attaches the resulting wl_buffer to a
+/// wl_subsurface of the tvjp window, so the Embedded Wayland
+/// Server does no compositing and no CPU readback. `serial` is the
+/// frame serial this descriptor was published under.
+#[derive(Debug)]
+pub struct DmabufDesc {
+    pub serial: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub y_invert: bool,
+    pub planes: Vec<DmabufPlaneDesc>,
+}
+
+impl DmabufDesc {
+    /// Duplicate the descriptor (fresh fds), or `None` if a dup
+    /// fails. `Clone` cannot fail, so this is a named method.
+    pub fn try_clone(&self) -> Option<Self> {
+        let mut planes = Vec::with_capacity(self.planes.len());
+        for p in &self.planes {
+            planes.push(DmabufPlaneDesc {
+                fd: p.fd.try_clone().ok()?,
+                plane_idx: p.plane_idx,
+                offset: p.offset,
+                stride: p.stride,
+                modifier: p.modifier,
+            });
+        }
+        Some(DmabufDesc {
+            serial: self.serial,
+            width: self.width,
+            height: self.height,
+            format: self.format,
+            y_invert: self.y_invert,
+            planes,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     latest: Option<Frame>,
+    /// Latest dmabuf descriptor published while a passthrough
+    /// consumer is active (see `passthrough_consumer`). `None`
+    /// when the latest frame is RGBA (`latest`) or nothing has
+    /// been published yet. The GUI forwards it to the host
+    /// passthrough client; `latest_frame()` lazily reads it back
+    /// on the caller's thread for the probe / fallback path.
+    latest_dmabuf: Option<DmabufDesc>,
+    /// A passthrough consumer (host subsurface client, or the
+    /// frame-lag probe) is attached: toplevel dmabuf commits
+    /// publish a descriptor instead of a synchronous EGL readback.
+    /// Off by default (probe / GUI enable it); off means the old
+    /// eager-readback path.
+    passthrough_consumer: bool,
+    /// Descriptors published while a consumer was active.
+    passthrough_frames: u64,
+    /// Toplevel vs Chrome-subsurface dmabuf commits (diagnostic:
+    /// the video frames may arrive on a subsurface, not the
+    /// toplevel — the probe prints these in FRAMELAG buffers).
+    toplevel_dmabuf_commits: u64,
+    subsurface_dmabuf_commits: u64,
     serial: u64,
     /// Frames successfully read from dmabuf buffers vs wl_shm
     /// buffers, and dmabuf imports that failed (read back as
@@ -226,6 +314,12 @@ pub enum InputEvent {
     /// Host IME surrounding-text deletion (chars, converted to
     /// bytes by the server): delete_surrounding_text + done.
     ImeDeleteSurrounding { before_chars: u32, after_chars: u32 },
+    /// A dmabuf frame the host passthrough client has presented
+    /// (or the probe has decoded): release the Chrome buffer
+    /// held for that serial, so Chrome may reuse it. The frame
+    /// callback (`done`) was already sent at commit time, so this
+    /// only unblocks buffer reuse.
+    ReleasePresented { serial: u64 },
 }
 
 pub struct EmbeddedServer {
@@ -305,15 +399,87 @@ impl EmbeddedServer {
         )
     }
 
-    /// Latest frame newer than `last_serial`, if any.
+    /// Latest frame newer than `last_serial`, if any. When the
+    /// latest frame is RGBA (wl_shm, or a dmabuf frame read back
+    /// eagerly because no passthrough consumer is active) it is
+    /// returned as-is. When it is a dmabuf descriptor (passthrough
+    /// mode), the pixels are read back lazily on the caller's
+    /// thread through a thread-local surfaceless EGL reader, so
+    /// the probe and the GUI fallback path keep working while the
+    /// server commit path itself never blocks on `glReadPixels`.
+    /// The caller must release the serial afterwards in
+    /// passthrough mode (`release_presented`), before Chrome
+    /// reuses the buffer: decode first, release second.
     pub fn latest_frame(&self, last_serial: u64) -> Option<(u32, u32, Vec<u8>, u64)> {
+        enum Snap {
+            Rgba(Frame, u64),
+            Desc(DmabufDesc, u64),
+        }
+        let snap = {
+            let s = self.shared.lock().unwrap();
+            if s.serial <= last_serial {
+                return None;
+            }
+            if let Some(f) = &s.latest {
+                Snap::Rgba(f.clone(), s.serial)
+            } else if let Some(d) = &s.latest_dmabuf {
+                Snap::Desc(d.try_clone()?, s.serial)
+            } else {
+                return None;
+            }
+        };
+        match snap {
+            Snap::Rgba(f, serial) => Some((f.width, f.height, f.rgba, serial)),
+            Snap::Desc(d, serial) => {
+                let rgba = lazy_dmabuf_read(&d, &self.shared)?;
+                Some((d.width, d.height, rgba, serial))
+            }
+        }
+    }
+
+    /// Latest dmabuf descriptor newer than `last_serial`, if any
+    /// (passthrough mode only). The caller forwards it to the host
+    /// passthrough client and releases the serial once the host
+    /// compositor is done with it (`release_presented`).
+    pub fn latest_dmabuf(&self, last_serial: u64) -> Option<DmabufDesc> {
         let s = self.shared.lock().unwrap();
         if s.serial > last_serial {
-            if let Some(f) = &s.latest {
-                return Some((f.width, f.height, f.rgba.clone(), s.serial));
+            if let Some(d) = &s.latest_dmabuf {
+                return d.try_clone();
             }
         }
         None
+    }
+
+    /// Tell the server a passthrough consumer is attached (the
+    /// host subsurface client, or the frame-lag probe): toplevel
+    /// dmabuf commits publish a descriptor instead of an eager
+    /// EGL readback. `false` restores the old readback path.
+    pub fn set_passthrough_consumer(&self, on: bool) {
+        self.shared.lock().unwrap().passthrough_consumer = on;
+    }
+
+    /// Release the Chrome buffer held for `serial` (see
+    /// `InputEvent::ReleasePresented`). No-op when nothing is
+    /// held for that serial (already released, or the frame was
+    /// an eager-readback / shm frame).
+    pub fn release_presented(&self, serial: u64) {
+        let _ = self
+            .input_tx
+            .send(InputEvent::ReleasePresented { serial });
+    }
+
+    /// (descriptors published while a consumer was active,
+    /// dmabuf frames total). The probe prints this to prove the
+    /// passthrough path was actually used.
+    pub fn passthrough_stats(&self) -> (u64, u64, u64, u64) {
+        let s = self.shared.lock().unwrap();
+        (
+            s.passthrough_frames,
+            s.dmabuf_frames,
+            s.toplevel_dmabuf_commits,
+            s.subsurface_dmabuf_commits,
+        )
     }
 
     pub fn clients(&self) -> usize {
@@ -349,7 +515,12 @@ impl EmbeddedServer {
     /// (surface pixels).
     pub fn surface_info(&self) -> ((u32, u32), (u32, u32), (u32, u32), (f64, f64)) {
         let s = self.shared.lock().unwrap();
-        let frame = s.latest.as_ref().map(|f| (f.width, f.height)).unwrap_or((0, 0));
+        let frame = s
+            .latest
+            .as_ref()
+            .map(|f| (f.width, f.height))
+            .or_else(|| s.latest_dmabuf.as_ref().map(|d| (d.width, d.height)))
+            .unwrap_or((0, 0));
         (s.target_size, s.configured, frame, s.last_pointer)
     }
 
@@ -440,6 +611,79 @@ impl EmbeddedServer {
     pub fn ime_delete_surrounding(&self, before_chars: u32, after_chars: u32) {
         let _ = self.input_tx.send(InputEvent::ImeDeleteSurrounding { before_chars, after_chars });
     }
+}
+
+// Read a published dmabuf descriptor back to RGBA on the
+// caller's thread, for the probe and the GUI fallback path.
+// Each calling thread lazily creates its own surfaceless EGL
+// reader (the server thread's reader must not be touched from
+// another thread). The readback happens outside the commit path,
+// so it never delays the frame serial the probe timestamps.
+thread_local! {
+    static LAZY_DMABUF_READER: std::cell::RefCell<Option<DmabufReader>> =
+        const { std::cell::RefCell::new(None) };
+    static LAZY_DMABUF_UNAVAILABLE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn lazy_dmabuf_read(desc: &DmabufDesc, shared: &Arc<Mutex<Shared>>) -> Option<Vec<u8>> {
+    if LAZY_DMABUF_UNAVAILABLE.with(|c| c.get()) {
+        return None;
+    }
+    // Duplicate the descriptor's fds into temporary planes first:
+    // no reader is needed when this fails.
+    let mut planes = Vec::with_capacity(desc.planes.len());
+    for p in &desc.planes {
+        match p.fd.try_clone() {
+            Ok(fd) => planes.push(DmabufPlane {
+                fd,
+                plane_idx: p.plane_idx,
+                offset: p.offset,
+                stride: p.stride,
+                modifier: p.modifier,
+            }),
+            Err(e) => {
+                let mut s = shared.lock().unwrap();
+                s.dmabuf_import_failures += 1;
+                s.dmabuf_last_error = format!("lazy dmabuf read: fd dup failed: {e}");
+                return None;
+            }
+        }
+    }
+    LAZY_DMABUF_READER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            match DmabufReader::new() {
+                Ok(r) => *slot = Some(r),
+                Err(e) => {
+                    drop(slot);
+                    LAZY_DMABUF_UNAVAILABLE.with(|c| c.set(true));
+                    let mut s = shared.lock().unwrap();
+                    s.dmabuf_import_failures += 1;
+                    s.dmabuf_last_error = format!("lazy dmabuf read: EGL setup failed: {e}");
+                    return None;
+                }
+            }
+        }
+        let reader = slot.as_mut().unwrap();
+        match reader.read(
+            &planes,
+            desc.width as i32,
+            desc.height as i32,
+            desc.format,
+            desc.y_invert,
+        ) {
+            Some(rgba) => Some(rgba),
+            None => {
+                let err = reader.last_error.clone();
+                drop(slot);
+                let mut s = shared.lock().unwrap();
+                s.dmabuf_import_failures += 1;
+                s.dmabuf_last_error = format!("lazy dmabuf read: {err}");
+                None
+            }
+        }
+    })
 }
 
 impl Drop for EmbeddedServer {
@@ -645,6 +889,13 @@ struct CompositorState {
     /// dev_t for dmabuf feedback (main_device / tranche target),
     /// resolved once from the DRM render node.
     dmabuf_device: Option<Vec<u8>>,
+    /// Toplevel dmabuf buffers published as descriptors while a
+    /// passthrough consumer is active, held (unreleased) until
+    /// the host compositor presents them
+    /// (`InputEvent::ReleasePresented`) or the bound below
+    /// releases the oldest: Chrome must not reuse a buffer the
+    /// host still displays. Ordered by frame serial.
+    pending_release: Vec<(u64, WlBuffer)>,
 }
 
 fn mmap_shm(fd: &OwnedFd, size: i32) -> Option<(usize, usize)> {
@@ -1260,6 +1511,7 @@ fn run_server(
         dmabuf_reader: None,
         dmabuf_unavailable: false,
         dmabuf_device: None,
+        pending_release: Vec::new(),
     };
     loop {
         while let Some(stream) = socket.accept()? {
@@ -1527,47 +1779,251 @@ impl CompositorState {
                 || parent.is_some();
             if !is_video_surface {
                 log::debug!("[wl] skip non-toplevel frame from surface={:?}", id);
-            }
-            if is_video_surface {
-                if let Some(frame) = self.read_buffer(&buf) {
-                    log::debug!("[wl] frame {}x{} from surface={:?}", frame.width, frame.height, id);
-                let mut shared = self.shared.lock().unwrap();
-                if parent.is_some() {
-                    // Subsurface: blit onto the parent's latest frame.
-                    if let Some(cur) = &mut shared.latest {
-                        // The committing subsurface's own position
-                        // (wl_subsurface.set_position); the parent
-                        // surface itself sits at (0, 0).
-                        let (ox, oy) =
-                            self.surfaces.get(&id).map(|s| s.offset).unwrap_or((0, 0));
-                        blit_rgba(cur, &frame, ox, oy);
-                        shared.serial += 1;
-                    } else {
-                        shared.latest = Some(frame);
-                        shared.serial += 1;
-                    }
-                    } else {
-                        let prev =
-                            shared.latest.as_ref().map(|f| (f.width, f.height));
-                        if prev != Some((frame.width, frame.height)) {
-                            log::info!(
-                                "[wl] frame size now {}x{} (was {:?})",
-                                frame.width,
-                                frame.height,
-                                prev
-                            );
+                buf.release();
+            } else if parent.is_none()
+                && self.shared.lock().unwrap().passthrough_consumer
+                && matches!(
+                    self.buffers.get(&buf.id()),
+                    Some(info) if matches!(info.kind, BufferKind::Dmabuf { .. })
+                )
+            {
+                // Passthrough mode: publish a descriptor instead of
+                // a synchronous EGL readback, and hold the buffer
+                // (no release yet) until the host compositor
+                // presents it (ReleasePresented) or the bound
+                // below releases the oldest. The frame callback
+                // is still sent immediately below, as before.
+                match self.dmabuf_desc_for(&buf) {
+                    Some(desc) => {
+                        let prev = self
+                            .shared
+                            .lock()
+                            .unwrap()
+                            .latest_dmabuf
+                            .as_ref()
+                            .map(|d| (d.width, d.height));
+                        let serial = {
+                            let mut shared = self.shared.lock().unwrap();
+                            if prev != Some((desc.width, desc.height)) {
+                                log::info!(
+                                    "[wl] dmabuf frame size now {}x{} (was {:?})",
+                                    desc.width,
+                                    desc.height,
+                                    prev
+                                );
+                            }
+                            shared.serial += 1;
+                            let serial = shared.serial;
+                            shared.latest_dmabuf = Some(DmabufDesc { serial, ..desc });
+                            shared.latest = None;
+                            shared.dmabuf_frames += 1;
+                            shared.passthrough_frames += 1;
+                            shared.toplevel_dmabuf_commits += 1;
+                            shared.toplevel_mapped = true;
+                            serial
+                        };
+                        self.pending_release.push((serial, buf));
+                        // Bound the held buffers: Chrome's pool
+                        // for this surface is small (3 seen in
+                        // the probe), so holding more than 2
+                        // would stall it even if the consumer
+                        // never releases. The consumer's
+                        // ReleasePresented already releases the
+                        // named serial and older ones; this is
+                        // only a backstop for a dead consumer.
+                        if self.pending_release.len() > 2 {
+                            let (_, old) = self.pending_release.remove(0);
+                            old.release();
                         }
-                        shared.latest = Some(frame);
-                        shared.serial += 1;
-                        shared.toplevel_mapped = true;
+                    }
+                    None => {
+                        // Descriptor build failed (fd dup): fall
+                        // back to the eager path for this frame.
+                        self.shared.lock().unwrap().toplevel_dmabuf_commits += 1;
+                        self.publish_rgba(&buf, &parent, &id);
+                        buf.release();
                     }
                 }
+            } else {
+                // Eager RGBA path (no consumer, wl_shm, or a
+                // Chrome subsurface): read back, publish, and
+                // release immediately, as before.
+                {
+                    let is_dmabuf = matches!(
+                        self.buffers.get(&buf.id()),
+                        Some(info) if matches!(info.kind, BufferKind::Dmabuf { .. })
+                    );
+                    if is_dmabuf {
+                        let mut shared = self.shared.lock().unwrap();
+                        if parent.is_none() {
+                            shared.toplevel_dmabuf_commits += 1;
+                        } else {
+                            shared.subsurface_dmabuf_commits += 1;
+                        }
+                    }
+                }
+                self.publish_rgba(&buf, &parent, &id);
+                buf.release();
             }
-            buf.release();
         }
         if let Some(cb) = pending_cb {
             let serial = self.next_serial();
             cb.done(serial);
+        }
+    }
+
+    /// Build a forwarding descriptor for a dmabuf buffer (fds
+    /// duplicated), or `None` when it is not a dmabuf buffer, has
+    /// bad dims, or a dup fails.
+    fn dmabuf_desc_for(&self, buffer: &WlBuffer) -> Option<DmabufDesc> {
+        let info = self.buffers.get(&buffer.id())?;
+        if info.width <= 0 || info.height <= 0 {
+            return None;
+        }
+        let (format, y_invert, planes) = match &info.kind {
+            BufferKind::Dmabuf { format, y_invert, planes } => (*format, *y_invert, planes),
+            BufferKind::Shm { .. } => return None,
+        };
+        let mut out = Vec::with_capacity(planes.len());
+        for p in planes {
+            out.push(DmabufPlaneDesc {
+                fd: p.fd.try_clone().ok()?,
+                plane_idx: p.plane_idx,
+                offset: p.offset,
+                stride: p.stride,
+                modifier: p.modifier,
+            });
+        }
+        Some(DmabufDesc {
+            serial: 0,
+            width: info.width as u32,
+            height: info.height as u32,
+            format,
+            y_invert,
+            planes: out,
+        })
+    }
+
+    /// Read a descriptor back to RGBA on the server thread
+    /// (subsurface materialization only). `None` on any failure;
+    /// the caller drops the subsurface frame in that case.
+    fn read_desc_rgba(&mut self, desc: &DmabufDesc) -> Option<Vec<u8>> {
+        if self.dmabuf_reader.is_none() && !self.dmabuf_unavailable {
+            match DmabufReader::new() {
+                Ok(r) => self.dmabuf_reader = Some(r),
+                Err(e) => {
+                    self.dmabuf_unavailable = true;
+                    self.shared.lock().unwrap().dmabuf_last_error = e.clone();
+                    log::warn!("[wl] dmabuf: EGL reader unavailable: {e} (materialize failed)");
+                    return None;
+                }
+            }
+        }
+        let reader = self.dmabuf_reader.as_mut()?;
+        let mut planes = Vec::with_capacity(desc.planes.len());
+        for p in &desc.planes {
+            planes.push(DmabufPlane {
+                fd: p.fd.try_clone().ok()?,
+                plane_idx: p.plane_idx,
+                offset: p.offset,
+                stride: p.stride,
+                modifier: p.modifier,
+            });
+        }
+        reader.read(
+            &planes,
+            desc.width as i32,
+            desc.height as i32,
+            desc.format,
+            desc.y_invert,
+        )
+    }
+
+    /// Eager RGBA publish (old path): read the buffer back and
+    /// publish it as `shared.latest`, blitting a Chrome subsurface
+    /// onto the parent frame. When the latest frame is currently a
+    /// passthrough descriptor, materialize it first (server-thread
+    /// readback) so the blit has an RGBA base; the published frame
+    /// is then RGBA and the GUI falls back to the texture path for
+    /// it. Any publish supersedes the descriptor.
+    fn publish_rgba(&mut self, buf: &WlBuffer, parent: &Option<ObjectId>, surface_id: &ObjectId) {
+        let Some(frame) = self.read_buffer(buf) else {
+            return;
+        };
+        log::debug!(
+            "[wl] frame {}x{} from surface={:?}",
+            frame.width,
+            frame.height,
+            surface_id
+        );
+        if parent.is_some() {
+            // Materialize the descriptor base before blitting
+            // (no shared lock held while the reader runs).
+            let base = {
+                let has_rgba = self.shared.lock().unwrap().latest.is_some();
+                if has_rgba {
+                    None
+                } else {
+                    let desc = self
+                        .shared
+                        .lock()
+                        .unwrap()
+                        .latest_dmabuf
+                        .as_ref()
+                        .and_then(|d| d.try_clone());
+                    desc.and_then(|desc| {
+                        let rgba = self.read_desc_rgba(&desc);
+                        rgba.map(|rgba| (desc, rgba))
+                    })
+                }
+            };
+            let mut shared = self.shared.lock().unwrap();
+            if shared.latest.is_none() {
+                if let Some((desc, rgba)) = base {
+                    shared.latest = Some(Frame {
+                        width: desc.width,
+                        height: desc.height,
+                        rgba,
+                    });
+                }
+            }
+            // Any publish supersedes the descriptor.
+            shared.latest_dmabuf = None;
+            if let Some(cur) = &mut shared.latest {
+                // Subsurface: blit onto the parent's latest frame.
+                // The committing subsurface's own position
+                // (wl_subsurface.set_position); the parent
+                // surface itself sits at (0, 0).
+                let (ox, oy) = self
+                    .surfaces
+                    .get(surface_id)
+                    .map(|s| s.offset)
+                    .unwrap_or((0, 0));
+                blit_rgba(cur, &frame, ox, oy);
+                shared.serial += 1;
+            } else {
+                shared.latest = Some(frame);
+                shared.serial += 1;
+            }
+        } else {
+            let mut shared = self.shared.lock().unwrap();
+            let prev = shared
+                .latest
+                .as_ref()
+                .map(|f| (f.width, f.height))
+                .or_else(|| shared.latest_dmabuf.as_ref().map(|d| (d.width, d.height)));
+            if prev != Some((frame.width, frame.height)) {
+                log::info!(
+                    "[wl] frame size now {}x{} (was {:?})",
+                    frame.width,
+                    frame.height,
+                    prev
+                );
+            }
+            shared.latest = Some(frame);
+            shared.latest_dmabuf = None;
+            shared.serial += 1;
+            shared.toplevel_mapped = true;
         }
     }
 }
@@ -2620,6 +3076,12 @@ impl Dispatch<WlBuffer, ()> for CompositorState {
             }
             // Dmabuf planes' fds close when the BufferInfo drops.
         }
+        // Never release a destroyed buffer: drop any held
+        // passthrough entry for it (the client is gone or the
+        // buffer is dead; a release would be meaningless).
+        state
+            .pending_release
+            .retain(|(_, b)| b.id() != resource.id());
     }
 }
 
@@ -3473,6 +3935,26 @@ impl CompositorState {
                 );
                 self.send_text_input(|ti| {
                     ti.delete_surrounding_text(before, after);
+                });
+            }
+            InputEvent::ReleasePresented { serial } => {
+                // The host compositor presented (or the probe
+                // decoded) the dmabuf frame for this serial: hand
+                // the buffer back to Chrome for reuse. The
+                // consumer only ever uses the latest descriptor,
+                // so every held buffer at or below this serial
+                // is superseded: release them all. (Releasing
+                // only the named one leaks missed serials, and
+                // with Chrome's small buffer pool that stalls
+                // the whole compositor: the probe saw exactly 3
+                // descriptor publishes and then a frozen page.)
+                self.pending_release.retain(|(s, buf)| {
+                    if *s <= serial {
+                        buf.release();
+                        false
+                    } else {
+                        true
+                    }
                 });
             }
         }
@@ -6262,6 +6744,19 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
     async fn probe_frame_lag_run(duration: Duration) {
         let server = EmbeddedServer::start().expect("start embedded server");
         server.set_size(1280, 720);
+        // Passthrough mode (default): the probe acts as the
+        // consumer, so toplevel dmabuf commits publish a
+        // descriptor instead of a synchronous EGL readback; the
+        // probe decodes via the lazy readback in `latest_frame`
+        // and releases each serial after decoding (decode first,
+        // release second, so Chrome never reuses a buffer under
+        // the decode). `TVJP_PROBE_PASSTHROUGH=0` selects the old
+        // eager-readback path, for the fallback comparison.
+        let passthrough = std::env::var("TVJP_PROBE_PASSTHROUGH")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        server.set_passthrough_consumer(passthrough);
+        eprintln!("FRAMELAG passthrough_consumer={passthrough}");
         let dir =
             std::env::temp_dir().join(format!("tvjp-wl-probe-framelag-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6347,7 +6842,7 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
         // Validity 2: the presented frame must decode, and must be
         // at or behind the page's current frame.
         let mut first_decoded: Option<u32> = None;
-        if let Some((w, h, rgba, _)) = server.latest_frame(0) {
+        if let Some((w, h, rgba, spot_serial)) = server.latest_frame(0) {
             match lag_decode(&rgba, w, h) {
                 Some(n) => {
                     first_decoded = Some(n);
@@ -6361,6 +6856,10 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
                     }
                 }
                 None => failures.push("first presented frame did not decode".to_string()),
+            }
+            // Decode first, release second (passthrough mode).
+            if passthrough {
+                server.release_presented(spot_serial);
             }
         } else {
             failures.push("no presented frame after warmup".to_string());
@@ -6447,6 +6946,12 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
                         }
                     }
                     _ => skipped += 1,
+                }
+                // Decode first, release second (passthrough mode):
+                // the buffer goes back to Chrome only after this
+                // serial's pixels were read.
+                if passthrough {
+                    server.release_presented(s);
                 }
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -6572,8 +7077,10 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
         }
         let (dmabuf_frames, shm_frames, dmabuf_failures, dmabuf_rejected, dmabuf_error) =
             server.buffer_stats();
+        let (passthrough_frames, _, toplevel_dmabuf, subsurface_dmabuf) =
+            server.passthrough_stats();
         eprintln!(
-            "FRAMELAG buffers: dmabuf_frames={dmabuf_frames} shm_frames={shm_frames} dmabuf_import_failures={dmabuf_failures} dmabuf_rejected={dmabuf_rejected} dmabuf_last_error={dmabuf_error}"
+            "FRAMELAG buffers: dmabuf_frames={dmabuf_frames} shm_frames={shm_frames} dmabuf_import_failures={dmabuf_failures} dmabuf_rejected={dmabuf_rejected} dmabuf_last_error={dmabuf_error} passthrough_frames={passthrough_frames} toplevel_dmabuf={toplevel_dmabuf} subsurface_dmabuf={subsurface_dmabuf}"
         );
 
         let _ = driver.quit().await;
