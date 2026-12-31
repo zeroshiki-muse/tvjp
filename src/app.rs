@@ -172,6 +172,10 @@ pub struct ViewerApp {
     /// Mouse buttons held down over the web tile (primary, secondary,
     /// middle) — for click edge detection when forwarding to CEF.
     web_mouse_down: [bool; 3],
+    /// Idle cursor-hide over the video tile (see cursor_idle.rs):
+    /// the pointer hides after CURSOR_HIDE_IDLE of stillness over
+    /// the tile and returns on the next movement.
+    cursor_idle: crate::cursor_idle::CursorIdleHider,
     stream_info: Option<StreamInfo>,
     service_info: ServiceInfo,
     status: String,
@@ -410,6 +414,7 @@ impl ViewerApp {
             #[cfg(feature = "wayland")]
             web_passthrough_active: false,
             web_mouse_down: [false; 3],
+            cursor_idle: crate::cursor_idle::CursorIdleHider::new(),
             stream_info: None,
             service_info: ServiceInfo::default(),
             status: String::from("起動しました"),
@@ -1758,7 +1763,16 @@ impl ViewerApp {
     /// as 920.9x496.9). Returns the Response rect when there is no
     /// texture yet.
     fn web_paint_rect(&self, size: egui::Vec2, response_rect: egui::Rect) -> egui::Rect {
-        let (tw, th) = (self.web_size.0 as f32, self.web_size.1 as f32);
+        Self::paint_rect(self.web_size, size, response_rect)
+    }
+
+    /// Aspect-fit of a `tex_size` texture into `size`, centered in
+    /// `response_rect`. The web tile uses it via `web_paint_rect`;
+    /// the 1seg tile uses it directly with `video_size` (the same
+    /// letterbox math, so the idle-hide rect matches the picture
+    /// actually painted).
+    fn paint_rect(tex_size: (u32, u32), size: egui::Vec2, response_rect: egui::Rect) -> egui::Rect {
+        let (tw, th) = (tex_size.0 as f32, tex_size.1 as f32);
         if tw <= 0.0 || th <= 0.0 {
             return response_rect;
         }
@@ -2142,6 +2156,36 @@ impl ViewerApp {
                 i.modifiers,
             )
         });
+        // Idle cursor-hide (see cursor_idle.rs): the shown shape
+        // is Chrome's cursor-shape-v1 request; hiding overrides it
+        // while the pointer rests over the tile, and the shape
+        // returns unchanged on the next movement. Any button
+        // press/release or scroll counts as activity, so a click
+        // re-shows the cursor in the same frame it is forwarded.
+        // (Placed here, before the motion forwarding below, so the
+        // hider sees the pointer even when it is off the tile and
+        // resets instead of hiding.)
+        let activity = prim_pressed
+            || prim_released
+            || sec_pressed
+            || sec_released
+            || mid_pressed
+            || mid_released
+            || ext1_pressed
+            || ext1_released
+            || ext2_pressed
+            || ext2_released
+            || scroll.x != 0.0
+            || scroll.y != 0.0;
+        let shape = server.cursor_shape();
+        crate::cursor_idle::apply_video_cursor(
+            &mut self.cursor_idle,
+            ui.ctx(),
+            rect,
+            hover_pos,
+            activity,
+            shape,
+        );
         // Modifier state (XKB masks: Shift=1, Control=4, Alt=8).
         let mut mods: u32 = 0;
         if modifiers.shift {
@@ -2168,10 +2212,6 @@ impl ViewerApp {
                 let x = (pos.x - rect.min.x) as f64 / rect.width() as f64 * sw as f64;
                 let y = (pos.y - rect.min.y) as f64 / rect.height() as f64 * sh as f64;
                 server.pointer_motion(x, y);
-                // Host cursor follows Chrome's requested shape
-                // (cursor-shape-v1): an I-beam over text fields,
-                // a hand over links, and so on.
-                ui.ctx().set_cursor_icon(server.cursor_shape());
                 if prim_pressed {
                     server.pointer_button(0x110, true);
                 }
@@ -2532,6 +2572,24 @@ impl ViewerApp {
             }
         }
         self.web_mouse_down = mouse_down;
+        // Idle cursor-hide (see cursor_idle.rs): CEF reports no
+        // cursor shape, so the shown icon is the default.
+        let activity = prim_pressed
+            || prim_released
+            || sec_pressed
+            || sec_released
+            || mid_pressed
+            || mid_released
+            || scroll.x != 0.0
+            || scroll.y != 0.0;
+        crate::cursor_idle::apply_video_cursor(
+            &mut self.cursor_idle,
+            ui.ctx(),
+            rect,
+            hover_pos,
+            activity,
+            egui::CursorIcon::Default,
+        );
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -2755,6 +2813,7 @@ impl ViewerApp {
             "playing": self.playing,
             "loading": self.loading,
             "fullscreen": self.fullscreen,
+            "cursor_hidden": self.cursor_idle.is_hidden(),
             "status": self.status,
             "genre_filter": self.genre_filter,
             "audio_mode": self.audio_mode.as_str(),
@@ -3546,9 +3605,39 @@ impl eframe::App for ViewerApp {
             } else {
                 size.x = avail.y * 16.0 / 9.0;
             }
-            ui.centered_and_justified(|ui| {
-                ui.add(egui::Image::new(tex).fit_to_exact_size(size));
+            let inner = ui
+                .centered_and_justified(|ui| ui.add(egui::Image::new(tex).fit_to_exact_size(size)));
+            // Idle cursor-hide over the 1seg tile (see
+            // cursor_idle.rs): the painted rect is the aspect-fit
+            // of the frame into `size`, centered in the Response
+            // rect — the same letterbox math as the web tile, so
+            // the hide only engages over the picture itself.
+            let paint_rect = Self::paint_rect(self.video_size, size, inner.inner.rect);
+            let (hover_pos, activity) = ui.input(|i| {
+                let p = &i.pointer;
+                (
+                    p.hover_pos(),
+                    p.button_pressed(egui::PointerButton::Primary)
+                        || p.button_released(egui::PointerButton::Primary)
+                        || p.button_pressed(egui::PointerButton::Secondary)
+                        || p.button_released(egui::PointerButton::Secondary)
+                        || p.button_pressed(egui::PointerButton::Middle)
+                        || p.button_released(egui::PointerButton::Middle)
+                        || p.button_pressed(egui::PointerButton::Extra1)
+                        || p.button_released(egui::PointerButton::Extra1)
+                        || p.button_pressed(egui::PointerButton::Extra2)
+                        || p.button_released(egui::PointerButton::Extra2)
+                        || i.smooth_scroll_delta != egui::Vec2::ZERO,
+                )
             });
+            crate::cursor_idle::apply_video_cursor(
+                &mut self.cursor_idle,
+                ui.ctx(),
+                paint_rect,
+                hover_pos,
+                activity,
+                egui::CursorIcon::Default,
+            );
         } else {
             ui.centered_and_justified(|ui| {
                 ui.label("映像なし — チャンネルを選んでください");
