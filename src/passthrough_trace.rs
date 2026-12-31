@@ -118,7 +118,46 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// CSV header, in column order (see the module docs).
-pub const CSV_HEADER: &str = "frame_id,buffer_id,width,height,A_us,B_us,C_us,D_us,E_us,F_us,AB_us,BC_us,CD_us,DE_us,EF_us,AF_us,status,threads";
+pub const CSV_HEADER: &str = "frame_id,buffer_id,width,height,A_us,B_us,C_us,D_us,E_us,F_us,AB_us,BC_us,CD_us,DE_us,EF_us,AF_us,status,threads,fb_refresh_ns,fb_seq,fb_flags";
+
+/// The `wp_presentation_feedback::Event::Presented` fields that
+/// are not the timestamp: `refresh` is the compositor's prediction
+/// of nanoseconds until the next output refresh (0 = no prediction),
+/// `seq` is the output's presentation sequence number, `flags` is
+/// the `wp_presentation_feedback::Kind` bitmask (vsync 0x1,
+/// hw_clock 0x2, hw_completion 0x4, zero_copy 0x8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedbackMeta {
+    pub refresh_ns: u32,
+    pub seq: u64,
+    pub flags: u32,
+}
+
+impl FeedbackMeta {
+    /// Decode the `Kind` bitmask into flag names.
+    pub fn flags_str(&self) -> String {
+        let mut names = Vec::new();
+        if self.flags & 0x1 != 0 {
+            names.push("vsync");
+        }
+        if self.flags & 0x2 != 0 {
+            names.push("hw_clock");
+        }
+        if self.flags & 0x4 != 0 {
+            names.push("hw_completion");
+        }
+        if self.flags & 0x8 != 0 {
+            names.push("zero_copy");
+        }
+        if self.flags & !0xF != 0 {
+            names.push("unknown");
+        }
+        if names.is_empty() {
+            names.push("none");
+        }
+        names.join("|")
+    }
+}
 
 /// Event indices into `FrameRec::t` / `FrameRec::threads`.
 const A: usize = 0;
@@ -170,6 +209,8 @@ struct FrameRec {
     height: u32,
     t: [Option<u64>; 6],
     threads: [String; 6],
+    /// Presentation-feedback metadata (presented rows only).
+    fb: Option<FeedbackMeta>,
 }
 
 impl FrameRec {
@@ -184,6 +225,7 @@ impl FrameRec {
             height,
             t,
             threads,
+            fb: None,
         }
     }
 
@@ -206,7 +248,7 @@ impl FrameRec {
             .collect::<Vec<_>>()
             .join(";");
         format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             self.serial,
             self.serial,
             self.width,
@@ -225,6 +267,9 @@ impl FrameRec {
             opt(self.interval(A, F)),
             status.as_str(),
             thread_list,
+            self.fb.map_or(String::new(), |f| f.refresh_ns.to_string()),
+            self.fb.map_or(String::new(), |f| f.seq.to_string()),
+            self.fb.map_or(String::new(), |f| f.flags.to_string()),
         )
     }
 }
@@ -568,8 +613,16 @@ impl PassthroughTrace {
     /// CLOCK_MONOTONIC_RAW, 7 = CLOCK_BOOTTIME). A clock that
     /// cannot be bridged to `Instant` finalises the frame as
     /// presented with F unplaced (see
-    /// `record_presented_unplaced`).
-    pub fn record_presented(&self, serial: u64, presented_ns: i64, clock_id: Option<u32>) {
+    /// `record_presented_unplaced`). `meta` carries the feedback
+    /// event's refresh prediction, sequence number and kind
+    /// flags; it is stored on the row even when F is unplaced.
+    pub fn record_presented(
+        &self,
+        serial: u64,
+        presented_ns: i64,
+        clock_id: Option<u32>,
+        meta: FeedbackMeta,
+    ) {
         match self.from_presentation_ns(presented_ns, clock_id) {
             Some(f_us) => {
                 let tag = thread_tag();
@@ -578,6 +631,7 @@ impl PassthroughTrace {
                     Some(mut rec) => {
                         rec.t[F] = Some(f_us);
                         rec.threads[F] = tag;
+                        rec.fb = Some(meta);
                         Self::write_completed(&mut inner, rec, Status::Presented);
                     }
                     None => inner.late_feedback += 1,
@@ -750,6 +804,49 @@ impl PassthroughTrace {
             let avg = gaps.iter().sum::<u64>() as f64 / gaps.len() as f64;
             out.push_str(&format!("implied fps: {:.1}\n", 1_000_000.0 / avg));
         }
+        // Presentation-feedback metadata (presented rows only):
+        // the refresh prediction, sequence numbers and kind flags
+        // the compositor reported. A constant refresh near the
+        // output period (e.g. 16666666ns at 60Hz) and vsync flags
+        // mean the feedback is vsync-quantised; the seq range
+        // shows how many output refreshes the run spanned.
+        let fbs: Vec<FeedbackMeta> = inner.completed.iter().filter_map(|r| r.fb).collect();
+        if !fbs.is_empty() {
+            let mut refreshes: Vec<u32> = fbs.iter().map(|f| f.refresh_ns).collect();
+            refreshes.sort_unstable();
+            refreshes.dedup();
+            let mut flag_sets: Vec<(u32, usize)> = Vec::new();
+            for f in &fbs {
+                if let Some(e) = flag_sets.iter_mut().find(|(v, _)| *v == f.flags) {
+                    e.1 += 1;
+                } else {
+                    flag_sets.push((f.flags, 1));
+                }
+            }
+            flag_sets.sort_unstable();
+            let flag_desc: Vec<String> = flag_sets
+                .iter()
+                .map(|(v, n)| {
+                    let names = FeedbackMeta {
+                        refresh_ns: 0,
+                        seq: 0,
+                        flags: *v,
+                    }
+                    .flags_str();
+                    format!("{v:#x}({names})x{n}")
+                })
+                .collect();
+            let seq_min = fbs.iter().map(|f| f.seq).min().unwrap_or(0);
+            let seq_max = fbs.iter().map(|f| f.seq).max().unwrap_or(0);
+            out.push_str(&format!(
+                "feedback: n={} refresh_ns distinct={:?} flags={} seq={}..{}\n",
+                fbs.len(),
+                refreshes,
+                flag_desc.join(" "),
+                seq_min,
+                seq_max,
+            ));
+        }
         // The D-C question, spelled out: is the created->pickup
         // wait close to the GUI frame interval?
         let cd: Vec<u64> = inner
@@ -862,7 +959,16 @@ mod tests {
         trace.record_d(1);
         trace.record_e(1);
         let mono = mono_ns_now();
-        trace.record_presented(1, mono, Some(1));
+        trace.record_presented(
+            1,
+            mono,
+            Some(1),
+            FeedbackMeta {
+                refresh_ns: 16_666_667,
+                seq: 42,
+                flags: 0x1,
+            },
+        );
         trace.finish();
         let csv = read_csv(&trace);
         let lines: Vec<&str> = csv.trim_end().lines().collect();
@@ -873,6 +979,9 @@ mod tests {
         assert_eq!(cols[1], "1"); // buffer_id
         assert_eq!(cols[2], "1280");
         assert_eq!(cols[16], "presented");
+        assert_eq!(cols[18], "16666667"); // fb_refresh_ns
+        assert_eq!(cols[19], "42"); // fb_seq
+        assert_eq!(cols[20], "1"); // fb_flags (vsync)
         // All interval columns present (AB..AF are cols 10..15).
         for (i, name) in ["AB", "BC", "CD", "DE", "EF", "AF"].iter().enumerate() {
             assert!(
@@ -1024,7 +1133,16 @@ mod tests {
         trace.record_d(1);
         trace.record_e(1);
         let raw_now = clock_ns(libc::CLOCK_MONOTONIC_RAW);
-        trace.record_presented(1, raw_now, Some(4));
+        trace.record_presented(
+            1,
+            raw_now,
+            Some(4),
+            FeedbackMeta {
+                refresh_ns: 16_666_667,
+                seq: 43,
+                flags: 0x1,
+            },
+        );
         trace.finish();
         let csv = read_csv(&trace);
         let row = csv.trim_end().lines().nth(1).unwrap();
@@ -1043,7 +1161,16 @@ mod tests {
         trace.record_c(1);
         trace.record_d(1);
         trace.record_e(1);
-        trace.record_presented(1, mono_ns_now(), Some(0));
+        trace.record_presented(
+            1,
+            mono_ns_now(),
+            Some(0),
+            FeedbackMeta {
+                refresh_ns: 0,
+                seq: 44,
+                flags: 0x0,
+            },
+        );
         trace.finish();
         let csv = read_csv(&trace);
         let row = csv.trim_end().lines().nth(1).unwrap();
@@ -1060,7 +1187,16 @@ mod tests {
         trace.record_c(1);
         trace.record_d(1);
         trace.record_e(1);
-        trace.record_presented(1, mono_ns_now(), Some(1));
+        trace.record_presented(
+            1,
+            mono_ns_now(),
+            Some(1),
+            FeedbackMeta {
+                refresh_ns: 16_666_667,
+                seq: 45,
+                flags: 0x5,
+            },
+        );
         trace.record_a(2, 1280, 720);
         trace.record_b(2);
         trace.record_failed(2);

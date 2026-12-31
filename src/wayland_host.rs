@@ -494,8 +494,24 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u64> for HostSta
                 tv_sec_hi,
                 tv_sec_lo,
                 tv_nsec,
-                ..
+                refresh,
+                seq_hi,
+                seq_lo,
+                flags,
             } => {
+                // Refresh prediction, output sequence number and
+                // kind flags (vsync 0x1, hw_clock 0x2, hw_completion
+                // 0x4, zero_copy 0x8): recorded on the trace row
+                // for the EF investigation (fixed pipeline vs
+                // repaint scheduling). The timestamp itself is
+                // converted below, as before.
+                let feedback_meta = crate::passthrough_trace::FeedbackMeta {
+                    refresh_ns: refresh,
+                    seq: ((seq_hi as u64) << 32) | seq_lo as u64,
+                    // `flags` arrives as WEnum<Kind>; the raw
+                    // bitmask is what the trace records.
+                    flags: flags.into(),
+                };
                 // Presentation time is in the compositor's
                 // presentation clock (see the clock_id event on
                 // `wp_presentation`). The trace converts it into
@@ -507,7 +523,7 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u64> for HostSta
                     * 1_000_000_000
                     + tv_nsec as i64;
                 if let Some(trace) = trace {
-                    trace.record_presented(serial, presented_ns, clock_id);
+                    trace.record_presented(serial, presented_ns, clock_id, feedback_meta);
                 }
             }
             wp_presentation_feedback::Event::Discarded => {
