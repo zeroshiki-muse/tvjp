@@ -3656,6 +3656,29 @@ impl eframe::App for ViewerApp {
         // process then only dies on SIGKILL, and the Chrome it
         // opened is orphaned. The heartbeat costs one cheap ui
         // pass per 500 ms while idle.
+        // Passthrough CD fix (option 2): poll for host buffers a
+        // second time, after present(). The first poll (logic())
+        // runs before present(), so a buffer whose creation
+        // completes during present() waits a whole logic() period
+        // (~25ms) before it is attached. A re-poll at the end of
+        // logic() was tried first and measured no improvement: the
+        // remaining logic() work after present() is shorter than
+        // the host import round trip (BC median ~0.11ms, p95
+        // ~0.6-0.85ms), so the queue is still empty there. This
+        // poll runs at the end of ui() instead — same frame, but
+        // after the egui pass (~2-4ms later), by which time the
+        // created event has arrived and the just-presented frame is
+        // attached + committed in the same frame. poll_created()
+        // is a no-op when nothing was created (no commit), each
+        // buffer is taken out of the queue exactly once (no double
+        // attach), and release / lifetime handling is untouched
+        // (still only in the first poll in logic()).
+        #[cfg(feature = "wayland")]
+        if self.current_web.is_some() && !self.is_external_window_channel() {
+            if let Some(host) = self.host_passthrough.as_mut() {
+                host.poll_created();
+            }
+        }
         let delay = if self.playing {
             self.next_repaint
         } else {
