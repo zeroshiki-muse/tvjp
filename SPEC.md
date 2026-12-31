@@ -959,6 +959,45 @@ Servo バックエンドは、コードは残してあるが既定のビルド�
   weston 内で動かす環境ではポインタ入力がクライアントに届かず、
   フォールバックでも UI のクリックが効かないため。weston 直結の
   フォールバックではクリック動作を確認。実デスクトップで要確認)。
+
+  パススルー遅延のフレーム単位計測 (2027-01-01)：パススルー化で ~3ms
+  しか改善せず ~21ms が残ったため、記述子→表示までの各段階をフレーム
+  単位で測る計測機能を追加した (新規 `src/passthrough_trace.rs`、
+  `TVJP_PASSTHROUGH_TRACE` で ON/OFF。`1` で既定パス
+  `~/.local/share/tvjp/passthrough-trace.csv`、それ以外の値はパス
+  として使う。既定は off)。イベント A〜F (descriptor_received、
+  buffer_create_sent、buffer_created、created_polled、
+  surface_committed、frame_presented) を frame_id (= buffer_id =
+  descriptor serial) ごとに CSV に記録し、終了時に区間ごとの
+  average / median / p90 / p95 / p99 / min / max と件数を
+  `<csv>.stats.txt` に出す。F はホストの `wp_presentation`
+  feedback で測る (presented / discarded を区別。feedback 要求は
+  commit の直前に serial をユーザーデータとして送る。feedback
+  オブジェクトは presented / discarded が destructor イベントの
+  ため自動破棄され、クライアント側の destroy は不要・存在しない)。
+  presentation clock は `clock_id` イベントで確認し、
+  CLOCK_MONOTONIC (1)・MONOTONIC_RAW (4)・BOOTTIME (7) に対応
+  (weston は 4 を出す。Mutter は 1)。それ以外の時計では F は欠損
+  (presented 扱いのまま F・EF・AF は空)。wp_presentation が無い
+  ホストでは release を表示の証拠として `no-feedback` で確定する。
+  計測だけの変更で、パススルー動作・buffer copy・同期・スレッド
+  所有・lifetime は不変。Tracy (`instrument` feature) とは別で、
+  feature ではなく環境変数による実行時 ON/OFF (off なら1回の
+  Option チェックのみ)。
+  測定結果 (nested weston headless + GL renderer + frame-lag ページ、
+  45 秒、2293 フレーム)：presented 1627、discarded 7、dropped 658
+  (Chrome ~55fps に対し GUI ~39Hz のため約 29% は転送前に supersede)、
+  failed / timed-out 0。AB 平均 9.4ms (GUI ポーリングの位相待ち)、
+  BC 平均 0.24ms、CD 平均 25.1ms (p95 25.8ms)、DE 平均 0.03ms、
+  EF 平均 41.3ms (p95 41.7ms)、AF 平均 76.0ms。CD が GUI の1周期
+  分あるのは構造的で、update() 内で poll_created が present より
+  先に走るため、present したフレームの created は次の update の
+  poll まで拾われない。EF はホストコンポジタのパイプライン深さ
+  (weston headless GL で ~41ms と安定)。AF の内訳は EF 54%・CD 33%・
+  AB 12%・BC/DE は無視できる。なお frame-lag プローブの 21.6ms は
+  Chrome→記述子公開までの遅れで、ホスト側の提示 (CD+EF) を含まない
+  ため、目に見える遅れはこちらの ~76ms が近い。性能改善は今回の
+  範囲外 (計測のみ)。
   計測コード (2026-12-26、instrument feature、Tracy)：
   GUI の logic()+draw 周期 (~25ms) の内訳を測るため、`instrument`
   feature を追加した (`cargo build --features instrument` で有効化。

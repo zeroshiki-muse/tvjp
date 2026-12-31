@@ -2973,6 +2973,7 @@ impl eframe::App for ViewerApp {
                             Ok(host) => {
                                 log::info!("[wl] dmabuf passthrough active (host subsurface)");
                                 server.set_passthrough_consumer(true);
+                                server.set_passthrough_trace(host.trace());
                                 self.host_passthrough = Some(host);
                             }
                             Err(e) => {
@@ -3013,6 +3014,7 @@ impl eframe::App for ViewerApp {
                 if drop_host {
                     self.host_passthrough = None;
                     server.set_passthrough_consumer(false);
+                    server.set_passthrough_trace(None);
                     self.web_passthrough_active = false;
                 }
                 // Passthrough path: forward the descriptor to the
@@ -3044,6 +3046,7 @@ impl eframe::App for ViewerApp {
                                     log::warn!("[wl] host present failed: {e} (texture fallback)");
                                     self.host_passthrough = None;
                                     server.set_passthrough_consumer(false);
+                                    server.set_passthrough_trace(None);
                                     self.web_passthrough_active = false;
                                 }
                             }

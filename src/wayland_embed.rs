@@ -93,6 +93,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::passthrough_trace::PassthroughTrace;
+
 use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::cursor_shape::v1::server::{
@@ -226,6 +228,10 @@ struct Shared {
     /// Off by default (probe / GUI enable it); off means the old
     /// eager-readback path.
     passthrough_consumer: bool,
+    /// Frame-level latency trace for the passthrough path, if the
+    /// GUI enabled one (`TVJP_PASSTHROUGH_TRACE`). Event A is
+    /// recorded when a descriptor is published below.
+    passthrough_trace: Option<Arc<PassthroughTrace>>,
     /// Descriptors published while a consumer was active.
     passthrough_frames: u64,
     /// Toplevel vs Chrome-subsurface dmabuf commits (diagnostic:
@@ -457,6 +463,13 @@ impl EmbeddedServer {
     /// EGL readback. `false` restores the old readback path.
     pub fn set_passthrough_consumer(&self, on: bool) {
         self.shared.lock().unwrap().passthrough_consumer = on;
+    }
+
+    /// Attach (or detach, with `None`) the passthrough latency
+    /// trace: descriptors published while it is attached get an
+    /// event-A timestamp. This does not change the consumer flag.
+    pub fn set_passthrough_trace(&self, trace: Option<Arc<PassthroughTrace>>) {
+        self.shared.lock().unwrap().passthrough_trace = trace;
     }
 
     /// Release the Chrome buffer held for `serial` (see
@@ -1802,7 +1815,8 @@ impl CompositorState {
                             .latest_dmabuf
                             .as_ref()
                             .map(|d| (d.width, d.height));
-                        let serial = {
+                        let (w, h) = (desc.width, desc.height);
+                        let (serial, trace) = {
                             let mut shared = self.shared.lock().unwrap();
                             if prev != Some((desc.width, desc.height)) {
                                 log::info!(
@@ -1820,8 +1834,15 @@ impl CompositorState {
                             shared.passthrough_frames += 1;
                             shared.toplevel_dmabuf_commits += 1;
                             shared.toplevel_mapped = true;
-                            serial
+                            let trace = shared.passthrough_trace.clone();
+                            (serial, trace)
                         };
+                        // Trace event A (descriptor_received): the
+                        // descriptor was just published. Recorded
+                        // outside the Shared lock.
+                        if let Some(trace) = trace {
+                            trace.record_a(serial, w, h);
+                        }
                         self.pending_release.push((serial, buf));
                         // Bound the held buffers: Chrome's pool
                         // for this surface is small (3 seen in

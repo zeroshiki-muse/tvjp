@@ -98,9 +98,13 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{
     self, ZwpLinuxDmabufV1,
 };
+use wayland_protocols::wp::presentation_time::client::{
+    wp_presentation, wp_presentation_feedback,
+};
 use wayland_protocols::wp::viewporter::client::wp_viewport::{self, WpViewport};
 use wayland_protocols::wp::viewporter::client::wp_viewporter::{self, WpViewporter};
 
+use crate::passthrough_trace::PassthroughTrace;
 use crate::wayland_embed::DmabufDesc;
 
 /// A host buffer currently owned by the host compositor.
@@ -145,6 +149,16 @@ struct HostInner {
     feedback_done: bool,
     /// Shut down: the dispatch handlers stop attaching.
     stopping: bool,
+    /// Frame-level latency trace, if enabled
+    /// (`TVJP_PASSTHROUGH_TRACE`): the dispatch thread records
+    /// event C (created) and event F (presentation feedback) into
+    /// it; the GUI thread records the rest. `None` when tracing
+    /// is off.
+    trace: Option<Arc<PassthroughTrace>>,
+    /// Presentation clock id announced by the host compositor
+    /// (`wp_presentation` clock_id event; 1 = CLOCK_MONOTONIC
+    /// on Linux). `None` until the event arrives.
+    presentation_clock_id: Option<u32>,
 }
 
 /// Dispatch state: shared state only. The subsurface proxies
@@ -354,11 +368,28 @@ impl Dispatch<ZwpLinuxBufferParamsV1, u64> for HostState {
                     inner.pending.remove(&serial);
                     return;
                 }
-                match inner.pending.remove(&serial) {
-                    Some((w, h, _)) => inner.created.push((serial, buffer, w, h)),
+                let created_now = match inner.pending.remove(&serial) {
+                    Some((w, h, _)) => {
+                        inner.created.push((serial, buffer, w, h));
+                        true
+                    }
                     // Created after the GUI gave up on it (timeout):
                     // nobody will attach it, so destroy it.
-                    None => buffer.destroy(),
+                    None => {
+                        buffer.destroy();
+                        false
+                    }
+                };
+                // Trace event C (buffer_created): only when the
+                // buffer actually joins the created queue. A
+                // post-timeout creation has no pending row any
+                // more (it was finalised as timed-out).
+                let trace = inner.trace.clone();
+                drop(inner);
+                if created_now {
+                    if let Some(trace) = trace {
+                        trace.record_c(serial);
+                    }
                 }
             }
             zwp_linux_buffer_params_v1::Event::Failed => {
@@ -410,6 +441,85 @@ impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for HostState {
     }
 }
 
+impl Dispatch<wp_presentation::WpPresentation, ()> for HostState {
+    fn event(
+        state: &mut HostState,
+        _proxy: &wp_presentation::WpPresentation,
+        event: wp_presentation::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<HostState>,
+    ) {
+        // The compositor announces the clock its presentation
+        // timestamps use (clock_id event, sent right after bind).
+        // 1 is CLOCK_MONOTONIC on Linux (what Mutter uses);
+        // weston announces 4 (CLOCK_MONOTONIC_RAW). A clock the
+        // trace cannot bridge means F stays unplaced for those
+        // frames (see the feedback handler).
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            let mut inner = state.inner.lock().unwrap();
+            if inner.presentation_clock_id != Some(clk_id) {
+                inner.presentation_clock_id = Some(clk_id);
+                if let Some(trace) = &inner.trace {
+                    trace.set_presentation_clock(clk_id);
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u64> for HostState {
+    fn event(
+        state: &mut HostState,
+        _proxy: &wp_presentation_feedback::WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        data: &u64,
+        _conn: &Connection,
+        _qhandle: &QueueHandle<HostState>,
+    ) {
+        // The feedback object's user data is the frame serial
+        // (set by `poll_created` when requesting feedback), so
+        // the presented/discarded event joins back to the frame.
+        // No destroy call here: `wp_presentation_feedback` has
+        // no destroy request, and the protocol destroys the
+        // object automatically once it delivers presented or
+        // discarded (both are `type="destructor"` events).
+        let serial = *data;
+        let (trace, clock_id) = {
+            let inner = state.inner.lock().unwrap();
+            (inner.trace.clone(), inner.presentation_clock_id)
+        };
+        match event {
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                ..
+            } => {
+                // Presentation time is in the compositor's
+                // presentation clock (see the clock_id event on
+                // `wp_presentation`). The trace converts it into
+                // the Instant domain for CLOCK_MONOTONIC (1),
+                // CLOCK_MONOTONIC_RAW (4) and CLOCK_BOOTTIME (7);
+                // any other clock leaves F unplaced (see
+                // `PassthroughTrace::record_presented`).
+                let presented_ns = (((tv_sec_hi as i64) << 32) | tv_sec_lo as i64)
+                    * 1_000_000_000
+                    + tv_nsec as i64;
+                if let Some(trace) = trace {
+                    trace.record_presented(serial, presented_ns, clock_id);
+                }
+            }
+            wp_presentation_feedback::Event::Discarded => {
+                if let Some(trace) = trace {
+                    trace.record_discarded(serial);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Parse a linux-dmabuf format table fd: 16 bytes per entry
 /// (u32 format, u32 padding, u64 modifier, native endian).
 fn parse_format_table(fd: OwnedFd, size: u32) -> Vec<(u32, u64)> {
@@ -441,8 +551,15 @@ pub struct HostPassthrough {
     surface: wl_surface::WlSurface,
     subsurface: wl_subsurface::WlSubsurface,
     viewport: WpViewport,
+    /// `wp_presentation` on the host, if the host offers it.
+    /// `None` means no presentation feedback: the trace records
+    /// F as missing (see `PassthroughTrace`).
+    presentation: Option<wp_presentation::WpPresentation>,
     inner: Arc<Mutex<HostInner>>,
     stop: Arc<AtomicBool>,
+    /// Frame-level latency trace, if enabled
+    /// (`TVJP_PASSTHROUGH_TRACE`). `None` when tracing is off.
+    trace: Option<Arc<PassthroughTrace>>,
     /// Whether the last present() failed synchronously (logged
     /// once by the GUI when it drops the client).
     last_error: Option<String>,
@@ -500,6 +617,20 @@ impl HostPassthrough {
         let viewporter: WpViewporter = globals
             .bind(&qh, 1..=1, ())
             .map_err(|e| format!("host wp_viewporter missing: {e:?}"))?;
+        // `wp_presentation` is optional: without it the
+        // passthrough still works, but the trace has no F event
+        // (see `PassthroughTrace::record_released`). Bind 1..=2,
+        // the range the host-present-probe uses.
+        let presentation: Option<wp_presentation::WpPresentation> =
+            match globals.bind(&qh, 1..=2, ()) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    log::info!(
+                        "[wl] host wp_presentation unavailable: {e:?} (trace F will be missing)"
+                    );
+                    None
+                }
+            };
         // The parent is winit's window surface, on this same
         // connection: wrap its raw pointer.
         // SAFETY: surface_ptr is winit's live window surface
@@ -533,6 +664,13 @@ impl HostPassthrough {
         // without waiting for the next egui parent commit.
         subsurface.set_desync();
         let viewport: WpViewport = viewporter.get_viewport(&surface, &qh, ());
+        // Frame-level latency trace (events A–F per frame),
+        // enabled at runtime via TVJP_PASSTHROUGH_TRACE; off by
+        // default.
+        let trace = PassthroughTrace::from_env();
+        if let Some(trace) = &trace {
+            trace.set_feedback_available(presentation.is_some());
+        }
         let inner = Arc::new(Mutex::new(HostInner {
             released: Vec::new(),
             failed: Vec::new(),
@@ -547,6 +685,8 @@ impl HostPassthrough {
             supported: HashSet::new(),
             feedback_done: false,
             stopping: false,
+            trace: trace.clone(),
+            presentation_clock_id: None,
         }));
         let mut state = HostState {
             inner: inner.clone(),
@@ -597,8 +737,10 @@ impl HostPassthrough {
             surface,
             subsurface,
             viewport,
+            presentation,
             inner,
             stop,
+            trace,
             last_error: None,
         })
     }
@@ -682,6 +824,11 @@ impl HostPassthrough {
             self.last_error = Some(format!("host flush: {e:?}"));
             return Err(format!("host flush: {e:?}"));
         }
+        // Trace event B (buffer_create_sent): the import request
+        // has just been flushed to the host.
+        if let Some(trace) = &self.trace {
+            trace.record_b(desc.serial);
+        }
         Ok(())
     }
 
@@ -696,6 +843,11 @@ impl HostPassthrough {
             return;
         }
         for (serial, buffer, w, h) in created {
+            // Trace event D (created_polled): the GUI thread took
+            // this buffer from the created queue.
+            if let Some(trace) = &self.trace {
+                trace.record_d(serial);
+            }
             let (geom, stopping) = {
                 let inner = self.inner.lock().unwrap();
                 (inner.geom, inner.stopping)
@@ -705,11 +857,29 @@ impl HostPassthrough {
                 continue;
             }
             let (x, y, gw, gh) = geom;
+            // Request presentation feedback for the commit below,
+            // before attaching/committing: the feedback object
+            // pairs with the next commit on this surface, and its
+            // user data (the frame serial) is how the dispatch
+            // thread joins the presented/discarded event back to
+            // the frame. The returned proxy is intentionally
+            // dropped (as in tools/host-present-probe): the object
+            // stays alive in the queue until the event arrives,
+            // and the protocol destroys it automatically after
+            // the presented/discarded event, so no destroy call
+            // is needed.
+            if let Some(presentation) = &self.presentation {
+                let _feedback = presentation.feedback(&self.surface, &self.qh, serial);
+            }
             self.viewport.set_source(0.0, 0.0, w as f64, h as f64);
             self.viewport.set_destination(gw, gh);
             self.subsurface.set_position(x, y);
             self.surface.attach(Some(&buffer), 0, 0);
             self.surface.commit();
+            // Trace event E (surface_committed).
+            if let Some(trace) = &self.trace {
+                trace.record_e(serial);
+            }
             let mut inner = self.inner.lock().unwrap();
             if let Some(old) = inner.current.take() {
                 inner.retired.push(old);
@@ -771,14 +941,32 @@ impl HostPassthrough {
     /// Drain serials the host compositor released (their Chrome
     /// buffers may be reused).
     pub fn take_released(&mut self) -> Vec<u64> {
-        let mut inner = self.inner.lock().unwrap();
-        std::mem::take(&mut inner.released)
+        let released = {
+            let mut inner = self.inner.lock().unwrap();
+            std::mem::take(&mut inner.released)
+        };
+        // Without wp_presentation, release is the only evidence a
+        // frame was shown (finalises as no-feedback).
+        if let Some(trace) = &self.trace {
+            for serial in &released {
+                trace.record_released(*serial);
+            }
+        }
+        released
     }
 
     /// Drain serials whose host buffer creation failed.
     pub fn take_failed(&mut self) -> Vec<u64> {
-        let mut inner = self.inner.lock().unwrap();
-        std::mem::take(&mut inner.failed)
+        let failed = {
+            let mut inner = self.inner.lock().unwrap();
+            std::mem::take(&mut inner.failed)
+        };
+        if let Some(trace) = &self.trace {
+            for serial in &failed {
+                trace.record_failed(*serial);
+            }
+        }
+        failed
     }
 
     /// Drain serials with no host response within `timeout`
@@ -817,7 +1005,19 @@ impl HostPassthrough {
                 true
             }
         });
+        drop(inner);
+        if let Some(trace) = &self.trace {
+            for serial in &out {
+                trace.record_timed_out(*serial);
+            }
+        }
         out
+    }
+
+    /// The frame-level latency trace, if enabled (cloned Arc;
+    /// the embedded server records event A into it).
+    pub fn trace(&self) -> Option<Arc<PassthroughTrace>> {
+        self.trace.clone()
     }
 
     /// Fatal host-side error, if the dispatch loop died.
@@ -855,6 +1055,12 @@ impl Drop for HostPassthrough {
         let display = self.conn.display();
         let _ = display.sync(&self.qh, ());
         let _ = self.conn.flush();
+        // Flush the latency trace (CSV + statistics). A feedback
+        // event that arrives after this is counted as late
+        // feedback, not lost silently (see PassthroughTrace).
+        if let Some(trace) = &self.trace {
+            trace.finish();
+        }
     }
 }
 
