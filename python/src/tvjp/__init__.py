@@ -68,7 +68,7 @@ import sys
 import threading
 from pathlib import Path
 
-__version__ = "0.7.2"
+__version__ = "0.7.3"
 
 __all__ = ["Tvjp", "TvjpError", "Session", "find_library", "__version__"]
 
