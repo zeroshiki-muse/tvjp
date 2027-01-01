@@ -75,7 +75,6 @@
 //! and the subsurface is hidden while they show.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::os::unix::io::{AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -143,8 +142,12 @@ struct HostInner {
     current: Option<HostBuffer>,
     /// Superseded buffers, still awaiting host release.
     retired: Vec<HostBuffer>,
-    /// (format, modifier) pairs the host advertised.
+    /// (format, modifier) pairs the host advertised, resolved
+    /// from the feedback tranches at Done (see `FeedbackState`).
     supported: HashSet<(u32, u64)>,
+    /// Accumulated linux-dmabuf feedback state (format table,
+    /// main device, tranches); resolved into `supported` at Done.
+    feedback: FeedbackState,
     /// The feedback roundtrip completed.
     feedback_done: bool,
     /// Shut down: the dispatch handlers stop attaching.
@@ -428,13 +431,118 @@ impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for HostState {
         match event {
             zwp_linux_dmabuf_feedback_v1::Event::FormatTable { fd, size } => {
                 let pairs = parse_format_table(fd, size);
+                log::debug!(
+                    "[wl] host dmabuf feedback: format_table size={} parsed={} pairs",
+                    size,
+                    pairs.len()
+                );
                 let mut inner = state.inner.lock().unwrap();
-                for p in pairs {
-                    inner.supported.insert(p);
+                // A new table invalidates the tranche indices of
+                // any previous set (on re-send the compositor
+                // sends all parameters again), so drop them.
+                inner.feedback.table = pairs;
+                inner.feedback.tranches.clear();
+                inner.feedback.current = None;
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } => {
+                log::debug!(
+                    "[wl] host dmabuf feedback: main_device len={}",
+                    device.len()
+                );
+                state.inner.lock().unwrap().feedback.main_device = Some(device);
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheTargetDevice { device } => {
+                log::debug!(
+                    "[wl] host dmabuf feedback: tranche_target_device len={}",
+                    device.len()
+                );
+                let mut inner = state.inner.lock().unwrap();
+                // A target device starts a new tranche. If the
+                // previous tranche never saw TrancheDone (a
+                // malformed stream), keep it anyway rather than
+                // dropping advertised formats.
+                if let Some(t) = inner.feedback.current.take() {
+                    inner.feedback.tranches.push(t);
+                }
+                inner.feedback.current = Some(FeedbackTranche {
+                    target_device: device,
+                    flags: 0,
+                    indices: Vec::new(),
+                });
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheFlags { flags } => {
+                let raw: u32 = flags.into();
+                log::debug!("[wl] host dmabuf feedback: tranche_flags {:#x}", raw);
+                match &mut state.inner.lock().unwrap().feedback.current {
+                    Some(t) => t.flags = raw,
+                    None => {
+                        log::warn!("[wl] host dmabuf feedback: tranche_flags with no open tranche")
+                    }
+                }
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats { indices } => {
+                // The wire array is raw bytes; each index is a
+                // u16 in native endianness (2 bytes per index).
+                // (The old log printed the byte length, which is
+                // why Mutter showed "320 indices" for a 160-entry
+                // table: 320 bytes = 160 u16 indices.)
+                if indices.len() % 2 != 0 {
+                    log::warn!(
+                        "[wl] host dmabuf feedback: tranche_formats odd byte length {}",
+                        indices.len()
+                    );
+                }
+                let n = indices.len() / 2;
+                log::debug!("[wl] host dmabuf feedback: tranche_formats {} indices", n);
+                match &mut state.inner.lock().unwrap().feedback.current {
+                    Some(t) => t.indices.extend(
+                        indices
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_ne_bytes(*c)),
+                    ),
+                    None => log::warn!(
+                        "[wl] host dmabuf feedback: tranche_formats with no open tranche"
+                    ),
+                }
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheDone => {
+                log::debug!("[wl] host dmabuf feedback: tranche_done");
+                let mut inner = state.inner.lock().unwrap();
+                if let Some(t) = inner.feedback.current.take() {
+                    inner.feedback.tranches.push(t);
                 }
             }
             zwp_linux_dmabuf_feedback_v1::Event::Done => {
-                state.inner.lock().unwrap().feedback_done = true;
+                log::debug!("[wl] host dmabuf feedback: done");
+                let mut inner = state.inner.lock().unwrap();
+                // A tranche still open at Done never saw
+                // TrancheDone; keep it (see TrancheTargetDevice).
+                if let Some(t) = inner.feedback.current.take() {
+                    inner.feedback.tranches.push(t);
+                }
+                let resolution = inner.feedback.resolve();
+                log::debug!(
+                    "[wl] host dmabuf feedback: resolved {} pairs via {} ({} tranches, {} invalid indices skipped)",
+                    resolution.supported.len(),
+                    resolution.rule,
+                    resolution.tranche_stats.len(),
+                    resolution.invalid_indices
+                );
+                for s in &resolution.tranche_stats {
+                    log::debug!(
+                        "[wl] host dmabuf feedback: tranche target={} flags={:#x} indices={} resolved={} distinct={} invalid={}",
+                        hex_bytes(&s.target_device),
+                        s.flags,
+                        s.indices,
+                        s.resolved,
+                        s.distinct,
+                        s.invalid
+                    );
+                }
+                inner.supported = resolution.supported;
+                inner.feedback_done = true;
             }
             _ => {}
         }
@@ -536,22 +644,274 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u64> for HostSta
     }
 }
 
+/// One linux-dmabuf feedback preference tranche (see the
+/// `zwp_linux_dmabuf_feedback_v1` protocol description): a target
+/// device, flags, and indices into the format table. Tranches are
+/// sent in descending preference order; all pairs in one tranche
+/// share the same preference.
+#[derive(Debug, Default, Clone)]
+struct FeedbackTranche {
+    /// Target device (dev_t bytes) this tranche's formats are
+    /// usable with.
+    target_device: Vec<u8>,
+    /// Raw tranche flags (scanout 0x1 since v4, sampling 0x2
+    /// since v6). A hint only: tvjp needs import + sampling,
+    /// which any tranche's formats satisfy if the host can
+    /// import them.
+    flags: u32,
+    /// Indices into the format table, accumulated over one or
+    /// more TrancheFormats events (per spec they accumulate).
+    indices: Vec<u16>,
+}
+
+/// Accumulated linux-dmabuf feedback state, built from the
+/// `zwp_linux_dmabuf_feedback_v1` events and resolved into the
+/// `supported` set at Done (the atomic point: the spec sends
+/// Done once after all parameters of a set have been sent).
+#[derive(Debug, Default)]
+struct FeedbackState {
+    /// Parsed format table: index -> (format, modifier). The
+    /// table is an *index* table, not the advertised set itself.
+    table: Vec<(u32, u64)>,
+    /// Main device (dev_t bytes), if announced (v4/v5; the event
+    /// is deprecated since v6).
+    main_device: Option<Vec<u8>>,
+    /// Finished tranches, in the compositor's preference order.
+    tranches: Vec<FeedbackTranche>,
+    /// Tranche currently being built (between
+    /// TrancheTargetDevice and TrancheDone).
+    current: Option<FeedbackTranche>,
+}
+
+/// Per-tranche resolution statistics, for the debug log.
+#[derive(Debug, Clone)]
+struct TrancheStats {
+    target_device: Vec<u8>,
+    flags: u32,
+    /// Indices received for this tranche.
+    indices: usize,
+    /// Indices that resolved to a table entry.
+    resolved: usize,
+    /// Distinct (format, modifier) pairs this tranche
+    /// contributes.
+    distinct: usize,
+    /// Indices out of range of the table (skipped).
+    invalid: usize,
+}
+
+/// The outcome of resolving feedback into the advertised set.
+#[derive(Debug)]
+struct FeedbackResolution {
+    supported: HashSet<(u32, u64)>,
+    /// Which rule built `supported`: "main-device-tranche",
+    /// "all-tranches", or "whole-table" (see `resolve`).
+    rule: &'static str,
+    tranche_stats: Vec<TrancheStats>,
+    /// Total out-of-range indices skipped across tranches.
+    invalid_indices: usize,
+}
+
+impl FeedbackState {
+    /// Resolve the accumulated feedback into the (format,
+    /// modifier) set the host actually advertised.
+    ///
+    /// The format table is an index table: only pairs referenced
+    /// by a tranche are advertised, so the old behaviour of
+    /// adding every table entry to `supported` over-admits (a
+    /// pair in the table but in no tranche was never advertised
+    /// as usable). Resolution rules, in order:
+    ///
+    /// 1. If at least one tranche's target_device equals
+    ///    main_device, use the union of those tranches' resolved
+    ///    pairs. The spec guarantees such a tranche exists and
+    ///    says clients need buffers the main device can import
+    ///    and read from; Chrome's buffers are allocated on the
+    ///    render device, which is the main device on a
+    ///    single-GPU host.
+    /// 2. Else if any tranche exists, use the union of all
+    ///    tranches' resolved pairs. The spec warns dev_t values
+    ///    cannot be compared for equality across node types
+    ///    (primary vs. render nodes of one GPU differ), so a
+    ///    byte-mismatch does not prove a different device; and
+    ///    over-admission is safe because a wrong pair fails
+    ///    asynchronously as `failed` and the GUI falls back to
+    ///    the texture path.
+    /// 3. Else (no tranches at all), fall back to the whole
+    ///    format table, i.e. the pre-tranche behaviour, so hosts
+    ///    that only send a table do not regress.
+    ///
+    /// Out-of-range indices are skipped (counted); duplicate
+    /// pairs collapse in the set. The tranche preference order
+    /// is preserved in `tranche_stats` but does not gate the
+    /// import decision: any advertised pair is importable.
+    fn resolve(&self) -> FeedbackResolution {
+        let mut tranche_stats = Vec::with_capacity(self.tranches.len());
+        let mut per_tranche: Vec<HashSet<(u32, u64)>> = Vec::with_capacity(self.tranches.len());
+        let mut invalid_indices = 0usize;
+        for t in &self.tranches {
+            let mut set = HashSet::new();
+            let mut resolved = 0usize;
+            let mut invalid = 0usize;
+            for &idx in &t.indices {
+                match self.table.get(idx as usize) {
+                    Some(&pair) => {
+                        resolved += 1;
+                        set.insert(pair);
+                    }
+                    None => invalid += 1,
+                }
+            }
+            invalid_indices += invalid;
+            tranche_stats.push(TrancheStats {
+                target_device: t.target_device.clone(),
+                flags: t.flags,
+                indices: t.indices.len(),
+                resolved,
+                distinct: set.len(),
+                invalid,
+            });
+            per_tranche.push(set);
+        }
+        let (supported, rule) = if !self.tranches.is_empty() {
+            let mut main_sets: HashSet<(u32, u64)> = HashSet::new();
+            let mut any_main = false;
+            if let Some(main) = &self.main_device {
+                for (t, set) in self.tranches.iter().zip(per_tranche.iter()) {
+                    if &t.target_device == main {
+                        any_main = true;
+                        main_sets.extend(set.iter().copied());
+                    }
+                }
+            }
+            if any_main {
+                (main_sets, "main-device-tranche")
+            } else {
+                let mut all = HashSet::new();
+                for set in &per_tranche {
+                    all.extend(set.iter().copied());
+                }
+                (all, "all-tranches")
+            }
+        } else {
+            (self.table.iter().copied().collect(), "whole-table")
+        };
+        FeedbackResolution {
+            supported,
+            rule,
+            tranche_stats,
+            invalid_indices,
+        }
+    }
+}
+
+/// Format a byte slice as colon-separated hex (dev_t values in
+/// logs and fixtures).
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
 /// Parse a linux-dmabuf format table fd: 16 bytes per entry
 /// (u32 format, u32 padding, u64 modifier, native endian).
+///
+/// The fd arrives via SCM_RIGHTS, so it shares the sender's file
+/// offset: Mutter leaves it at the end of the table (offset ==
+/// size), weston rewinds it to 0. The protocol requires the client
+/// to map the fd read-only private (`mmap`, PROT_READ, MAP_PRIVATE,
+/// offset 0), which reads from the start regardless of the shared
+/// file position — so `read_to_end` (position-dependent) is wrong
+/// here, and `seek(0)` would disturb the shared offset. `mmap`
+/// with an explicit offset of 0 avoids both problems.
+///
+/// Returns an empty vec (and logs a warning) on any malformed
+/// input: size not a multiple of 16, a file shorter than `size`,
+/// or mmap failure. A failed parse is never treated as success:
+/// the caller sees 0 pairs and `try_new` fails, so the GUI falls
+/// back to the texture path.
 fn parse_format_table(fd: OwnedFd, size: u32) -> Vec<(u32, u64)> {
+    use std::os::unix::io::AsRawFd;
     let mut file = std::fs::File::from(fd);
-    let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
+    // The fd arrives via SCM_RIGHTS, so it shares the sender's
+    // file offset. Log it before reading: if the compositor left
+    // it at the end of the table, a position-based read would
+    // return 0 bytes even though the table is non-empty.
+    let offset_before = {
+        use std::io::Seek;
+        file.stream_position().unwrap_or(u64::MAX)
+    };
+    if size == 0 {
+        log::debug!(
+            "[wl] host dmabuf feedback: format_table read size=0 offset_before={} bytes_read=0 err=false (empty table)",
+            offset_before
+        );
         return Vec::new();
     }
-    let n = (size as usize).min(bytes.len()) / 16;
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let e = &bytes[i * 16..(i + 1) * 16];
-        let format = u32::from_ne_bytes(e[0..4].try_into().unwrap());
-        let modifier = u64::from_ne_bytes(e[8..16].try_into().unwrap());
-        out.push((format, modifier));
+    if !size.is_multiple_of(16) {
+        log::warn!(
+            "[wl] host dmabuf feedback: format_table size={} is not a multiple of 16, ignoring table",
+            size
+        );
+        return Vec::new();
     }
+    // Guard against a truncated file: accessing an mmap past EOF
+    // raises SIGBUS, so check the file length first. (The
+    // protocol forbids the compositor from mutating the table
+    // after sending the event, so the length cannot shrink under
+    // us afterwards.)
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_len < size as u64 {
+        log::warn!(
+            "[wl] host dmabuf feedback: format_table size={} but file is only {} bytes, ignoring table",
+            size,
+            file_len
+        );
+        return Vec::new();
+    }
+    let len = size as usize;
+    // SAFETY: `file` is a valid fd (owned by us); `len` > 0 and
+    // a multiple of 16; offset 0 is page-aligned; PROT_READ |
+    // MAP_PRIVATE is the read-only private mapping the protocol
+    // requires; the file is at least `len` bytes, so every byte
+    // of the mapping is backed. The mapping is unmapped before
+    // this function returns and the fd is closed on drop.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        log::warn!(
+            "[wl] host dmabuf feedback: format_table mmap of {} bytes failed: {}",
+            len,
+            std::io::Error::last_os_error()
+        );
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(len / 16);
+    unsafe {
+        let bytes = std::slice::from_raw_parts(ptr as *const u8, len);
+        for i in 0..len / 16 {
+            let e = &bytes[i * 16..(i + 1) * 16];
+            let format = u32::from_ne_bytes(e[0..4].try_into().unwrap());
+            let modifier = u64::from_ne_bytes(e[8..16].try_into().unwrap());
+            out.push((format, modifier));
+        }
+        libc::munmap(ptr, len);
+    }
+    log::debug!(
+        "[wl] host dmabuf feedback: format_table read size={} offset_before={} bytes_read={} err=false",
+        size,
+        offset_before,
+        out.len() * 16
+    );
     out
 }
 
@@ -699,6 +1059,7 @@ impl HostPassthrough {
             current: None,
             retired: Vec::new(),
             supported: HashSet::new(),
+            feedback: FeedbackState::default(),
             feedback_done: false,
             stopping: false,
             trace: trace.clone(),
@@ -718,6 +1079,11 @@ impl HostPassthrough {
         feedback.destroy();
         {
             let inner_guard = inner.lock().unwrap();
+            log::debug!(
+                "[wl] host dmabuf feedback result: done={} supported={} pairs",
+                inner_guard.feedback_done,
+                inner_guard.supported.len()
+            );
             if !inner_guard.feedback_done {
                 return Err("host dmabuf feedback never completed".to_string());
             }
@@ -1082,22 +1448,20 @@ impl Drop for HostPassthrough {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_format_table;
+    use super::{parse_format_table, FeedbackState, FeedbackTranche};
+    use std::collections::HashSet;
     use std::os::unix::io::OwnedFd;
 
     fn memfd_with(data: &[u8]) -> OwnedFd {
         use std::os::unix::io::FromRawFd;
         let name = std::ffi::CString::new("tvjp-test-table").unwrap();
-        let fd = unsafe {
-            libc::memfd_create(name.as_ptr(), 0)
-        };
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), 0) };
         assert!(fd >= 0, "memfd_create failed");
         let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
         use std::io::Write;
         file.write_all(data).unwrap();
-        // Rewind: parse_format_table reads from offset 0, and a
-        // freshly written memfd sits at EOF (the compositor's
-        // format-table fd arrives at offset 0).
+        // Rewind to offset 0 (the weston case: the compositor's
+        // format-table fd arrives rewound).
         use std::io::Seek;
         file.seek(std::io::SeekFrom::Start(0)).unwrap();
         file.into()
@@ -1118,10 +1482,262 @@ mod tests {
         let pairs = parse_format_table(fd, data.len() as u32);
         assert_eq!(
             pairs,
-            vec![
-                (0x3432_5241, 0x0100_0000_0000_0001),
-                (0x3432_5258, 0),
-            ]
+            vec![(0x3432_5241, 0x0100_0000_0000_0001), (0x3432_5258, 0),]
         );
+    }
+
+    /// memfd with the file offset left at EOF after writing (the
+    /// Mutter case: the compositor's format-table fd arrives with
+    /// the offset at the end of the table).
+    fn memfd_at_eof(data: &[u8]) -> OwnedFd {
+        use std::os::unix::io::FromRawFd;
+        let name = std::ffi::CString::new("tvjp-test-table").unwrap();
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), 0) };
+        assert!(fd >= 0, "memfd_create failed");
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        use std::io::Write;
+        file.write_all(data).unwrap();
+        file.into()
+    }
+
+    /// Test table data: (format 0x34325241, modifier
+    /// 0x100000000000001) + (format 0x34325258, modifier 0).
+    fn two_pair_data() -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&0x3432_5241u32.to_ne_bytes());
+        data.extend_from_slice(&0u32.to_ne_bytes());
+        data.extend_from_slice(&0x0100_0000_0000_0001u64.to_ne_bytes());
+        data.extend_from_slice(&0x3432_5258u32.to_ne_bytes());
+        data.extend_from_slice(&0u32.to_ne_bytes());
+        data.extend_from_slice(&0u64.to_ne_bytes());
+        data
+    }
+
+    fn feedback_with(
+        table: Vec<(u32, u64)>,
+        main: Option<Vec<u8>>,
+        tranches: Vec<FeedbackTranche>,
+    ) -> FeedbackState {
+        FeedbackState {
+            table,
+            main_device: main,
+            tranches,
+            current: None,
+        }
+    }
+
+    fn tranche(target: &[u8], flags: u32, indices: &[u16]) -> FeedbackTranche {
+        FeedbackTranche {
+            target_device: target.to_vec(),
+            flags,
+            indices: indices.to_vec(),
+        }
+    }
+
+    #[test]
+    fn format_table_parses_pairs_at_eof_offset() {
+        // The Mutter case: the fd arrives with the offset at the
+        // end of the table (offset == size). mmap reads from
+        // offset 0 regardless, so all pairs must still parse.
+        let data = two_pair_data();
+        let fd = memfd_at_eof(&data);
+        let pairs = parse_format_table(fd, data.len() as u32);
+        assert_eq!(
+            pairs,
+            vec![(0x3432_5241, 0x0100_0000_0000_0001), (0x3432_5258, 0),]
+        );
+    }
+
+    #[test]
+    fn format_table_empty() {
+        let fd = memfd_with(&[]);
+        assert!(parse_format_table(fd, 0).is_empty());
+        let fd = memfd_at_eof(&[]);
+        assert!(parse_format_table(fd, 0).is_empty());
+    }
+
+    #[test]
+    fn format_table_size_not_multiple_of_16() {
+        // 24 bytes: one whole entry plus a partial one. A
+        // malformed table is rejected outright, not truncated.
+        let data = two_pair_data();
+        let fd = memfd_with(&data[..24]);
+        assert!(parse_format_table(fd, 24).is_empty());
+    }
+
+    #[test]
+    fn format_table_mmap_failure() {
+        // A directory fd cannot be mmap'd (ENODEV). The parse
+        // must fail safe (empty vec), never panic or succeed
+        // with partial data.
+        let file = std::fs::File::open("/tmp").unwrap();
+        let fd: OwnedFd = file.into();
+        assert!(parse_format_table(fd, 16).is_empty());
+    }
+
+    #[test]
+    fn format_table_short_file() {
+        // size claims 32 bytes but the file holds 16: accessing
+        // past EOF would SIGBUS under mmap, so the table is
+        // rejected before mapping.
+        let data = two_pair_data();
+        let fd = memfd_with(&data[..16]);
+        assert!(parse_format_table(fd, 32).is_empty());
+    }
+
+    #[test]
+    fn feedback_resolves_multiple_tranches() {
+        // Table: A=(0x1, 0), B=(0x2, 0), C=(0x3, 0).
+        // Tranche 1 (target == main): indices [0, 2] -> {A, C}.
+        // Tranche 2 (other device): indices [1] -> {B}.
+        // Only the main-device tranche applies.
+        let fb = feedback_with(
+            vec![(0x1, 0), (0x2, 0), (0x3, 0)],
+            Some(vec![0xAA]),
+            vec![tranche(&[0xAA], 0, &[0, 2]), tranche(&[0xBB], 0, &[1])],
+        );
+        let r = fb.resolve();
+        assert_eq!(r.rule, "main-device-tranche");
+        assert_eq!(r.supported, HashSet::from([(0x1u32, 0u64), (0x3u32, 0u64)]));
+        assert_eq!(r.invalid_indices, 0);
+        assert_eq!(r.tranche_stats.len(), 2);
+        assert_eq!(r.tranche_stats[0].distinct, 2);
+        assert_eq!(r.tranche_stats[1].distinct, 1);
+    }
+
+    #[test]
+    fn feedback_same_pair_in_multiple_tranches() {
+        // Pair A is referenced by two tranches; it appears once
+        // in the supported set.
+        let fb = feedback_with(
+            vec![(0x1, 0), (0x2, 0)],
+            Some(vec![0xAA]),
+            vec![tranche(&[0xAA], 0, &[0]), tranche(&[0xBB], 0, &[0, 1])],
+        );
+        let r = fb.resolve();
+        assert_eq!(r.rule, "main-device-tranche");
+        assert_eq!(r.supported, HashSet::from([(0x1u32, 0u64)]));
+    }
+
+    #[test]
+    fn feedback_no_main_device_uses_all_tranches() {
+        let fb = feedback_with(
+            vec![(0x1, 0), (0x2, 0)],
+            None,
+            vec![tranche(&[0xAA], 0, &[0]), tranche(&[0xBB], 0, &[1])],
+        );
+        let r = fb.resolve();
+        assert_eq!(r.rule, "all-tranches");
+        assert_eq!(r.supported, HashSet::from([(0x1u32, 0u64), (0x2u32, 0u64)]));
+    }
+
+    #[test]
+    fn feedback_invalid_index_skipped() {
+        // Index 7 is out of range for a 2-entry table: skipped,
+        // the valid indices still resolve, no panic.
+        let fb = feedback_with(
+            vec![(0x1, 0), (0x2, 0)],
+            Some(vec![0xAA]),
+            vec![tranche(&[0xAA], 0, &[0, 7, 1])],
+        );
+        let r = fb.resolve();
+        assert_eq!(r.supported, HashSet::from([(0x1u32, 0u64), (0x2u32, 0u64)]));
+        assert_eq!(r.invalid_indices, 1);
+        assert_eq!(r.tranche_stats[0].resolved, 2);
+        assert_eq!(r.tranche_stats[0].invalid, 1);
+    }
+
+    #[test]
+    fn feedback_empty_table() {
+        let fb = feedback_with(vec![], Some(vec![0xAA]), vec![tranche(&[0xAA], 0, &[0, 1])]);
+        let r = fb.resolve();
+        assert!(r.supported.is_empty());
+        assert_eq!(r.invalid_indices, 2);
+    }
+
+    #[test]
+    fn feedback_no_tranches_falls_back_to_table() {
+        // A host that sends only a format table (no tranches):
+        // keep the previous whole-table behaviour.
+        let fb = feedback_with(vec![(0x1, 0), (0x2, 0)], Some(vec![0xAA]), vec![]);
+        let r = fb.resolve();
+        assert_eq!(r.rule, "whole-table");
+        assert_eq!(r.supported, HashSet::from([(0x1u32, 0u64), (0x2u32, 0u64)]));
+    }
+
+    /// Parse a colon-separated hex byte string (dev_t in fixtures).
+    fn hex_to_bytes(s: &str) -> Vec<u8> {
+        s.split(':')
+            .map(|h| u8::from_str_radix(h, 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn feedback_fixture_replays() {
+        // Replay the real feedback captured on Mutter (GNOME
+        // Shell 50.1) and nested weston 14.0.2: parse the saved
+        // format table, resolve the saved tranches, and check the
+        // resolution matches what the live run recorded — and
+        // that Chrome's video buffer pair is importable.
+        for (dir, expected_pairs) in [
+            ("dmabuf-feedback-mutter", 160usize),
+            ("dmabuf-feedback-weston", 152usize),
+        ] {
+            let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(dir);
+            let data = std::fs::read(base.join("format-table.bin")).unwrap();
+            // The fixture table is read back through the same
+            // mmap parse, with the fd offset at EOF (Mutter).
+            let fd = memfd_at_eof(&data);
+            let table = parse_format_table(fd, data.len() as u32);
+            assert_eq!(table.len(), expected_pairs, "{dir}: table pairs");
+            let json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(base.join("feedback.json")).unwrap())
+                    .unwrap();
+            let main = json["main_device"].as_str().map(hex_to_bytes);
+            let tranches: Vec<FeedbackTranche> = json["tranches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| FeedbackTranche {
+                    target_device: hex_to_bytes(t["target_device"].as_str().unwrap()),
+                    flags: t["flags"].as_u64().unwrap() as u32,
+                    indices: t["indices"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|i| i.as_u64().unwrap() as u16)
+                        .collect(),
+                })
+                .collect();
+            assert_eq!(tranches.len(), 1, "{dir}: tranche count");
+            let fb = FeedbackState {
+                table,
+                main_device: main,
+                tranches,
+                current: None,
+            };
+            let r = fb.resolve();
+            assert_eq!(r.rule, "main-device-tranche", "{dir}: rule");
+            assert_eq!(r.supported.len(), expected_pairs, "{dir}: supported");
+            assert_eq!(
+                r.supported.len(),
+                json["supported_count"].as_u64().unwrap() as usize,
+                "{dir}: supported_count matches the live run"
+            );
+            assert_eq!(
+                r.invalid_indices,
+                json["invalid_indices"].as_u64().unwrap() as usize,
+                "{dir}: invalid_indices matches the live run"
+            );
+            assert_eq!(r.tranche_stats[0].resolved, expected_pairs);
+            // Chrome's video buffer (toplevel 960x542 dmabuf,
+            // ARGB8888 X-tiled) must be importable.
+            assert!(
+                r.supported.contains(&(0x3432_5241, 0x0100_0000_0000_0001)),
+                "{dir}: video pair missing from supported"
+            );
+        }
     }
 }
