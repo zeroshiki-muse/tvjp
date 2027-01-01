@@ -51,6 +51,13 @@ wayland = ["dep:wayland-server", "dep:wayland-protocols", "dep:xkbcommon", "dep:
 # src/instrument.rs). Opt-in; the default build is unaffected.
 # Enable with `cargo build --features instrument`.
 instrument = ["dep:tracy-client"]
+# Per-surface commit trace (see src/surface_trace.rs): records
+# which Wayland surface Chrome draws its video on and which route
+# (dmabuf passthrough vs RGBA readback) each buffer takes, as CSV.
+# Opt-in; the default build does not compile the measurement code.
+# Enable with `cargo build --features surface-trace`. The tvjp-debug
+# deb ships the feature build as /usr/bin/tvjp-surface-trace.
+surface-trace = []
 
 [dependencies]
 eframe = "0.38"

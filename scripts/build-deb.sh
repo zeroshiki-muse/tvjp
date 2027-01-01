@@ -65,6 +65,12 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     export CXXFLAGS="$CFLAGS"
     (cd "$REPO" && RUSTFLAGS="--remap-path-prefix=$HOME=/build" \
         cargo build --workspace --release)
+    echo "-- cargo build -p tvjp --release --features surface-trace (separate target dir)"
+    # The surface-trace build is a separate binary (tvjp-surface-trace)
+    # shipped in the tvjp-debug deb only. It builds in its own target
+    # dir so target/release stays the plain default build.
+    (cd "$REPO" && CARGO_TARGET_DIR="$REPO/target-surface-trace" RUSTFLAGS="--remap-path-prefix=$HOME=/build" \
+        cargo build -p tvjp --release --features surface-trace)
 fi
 
 BIN="$REPO/target/release/tvjp"
@@ -73,10 +79,14 @@ LIBTVJP="$REPO/target/release/libtvjp.so"
 # host-present-probe is a workspace member (tools/host-present-probe),
 # so cargo build --workspace builds it; it ships in the tvjp-debug deb.
 PROBE="$REPO/target/release/host-present-probe"
+# surface-trace feature build (tvjp-debug deb only, as
+# /usr/bin/tvjp-surface-trace; built in its own target dir above).
+SURFTRACE_BIN="$REPO/target-surface-trace/release/tvjp"
 [ -x "$BIN" ] || { echo "error: $BIN not found (run without --skip-build)" >&2; exit 1; }
 [ -f "$LIB" ] || { echo "error: $LIB not found (cargo build --workspace is required)" >&2; exit 1; }
 [ -f "$LIBTVJP" ] || { echo "error: $LIBTVJP not found (cargo build --workspace is required)" >&2; exit 1; }
 [ -x "$PROBE" ] || { echo "error: $PROBE not found (cargo build --workspace is required)" >&2; exit 1; }
+[ -x "$SURFTRACE_BIN" ] || { echo "error: $SURFTRACE_BIN not found (cargo build --features surface-trace is required)" >&2; exit 1; }
 # NOTE: chromedriver is NOT bundled in the .deb (2026-12-19 decision:
 # the browser version varies by environment, so a bundled driver may
 # not match the user's Chrome). The app downloads the matching driver
@@ -112,7 +122,13 @@ if [ "$probe_home_count" -gt 0 ]; then
     strings "$PROBE" | grep "/home/" | sort -u | head -5 >&2
     exit 1
 fi
-echo "   ok: no /home/... strings in tvjp / libtvjp_oneseg.so / libtvjp.so / host-present-probe"
+surftrace_home_count="$(strings "$SURFTRACE_BIN" | grep -c "/home/" || true)"
+if [ "$surftrace_home_count" -gt 0 ]; then
+    echo "error: $SURFTRACE_BIN still contains /home/... strings ($surftrace_home_count)" >&2
+    strings "$SURFTRACE_BIN" | grep "/home/" | sort -u | head -5 >&2
+    exit 1
+fi
+echo "   ok: no /home/... strings in tvjp / libtvjp_oneseg.so / libtvjp.so / host-present-probe / tvjp-surface-trace"
 
 mkdir -p "$OUT"
 STAGE_TVJP="$OUT/stage-tvjp"
@@ -200,6 +216,7 @@ chmod 755 "$STAGE_TVJP/DEBIAN/postinst"
 echo "-- stage tvjp-debug"
 install -Dm755 "$REPO/scripts/gui-debug.sh" "$STAGE_DEBUG/usr/bin/tvjp-gui-debug"
 install -Dm755 "$PROBE" "$STAGE_DEBUG/usr/bin/tvjp-host-present-probe"
+install -Dm755 "$SURFTRACE_BIN" "$STAGE_DEBUG/usr/bin/tvjp-surface-trace"
 mkdir -p "$STAGE_DEBUG/usr/share/doc/tvjp-debug"
 cat > "$STAGE_DEBUG/usr/share/doc/tvjp-debug/README" <<'EOF'
 tvjp-debug — Xvfb-based agent debugging tools for TVJP
@@ -238,6 +255,22 @@ does). See tools/host-present-probe/README.md in the source repository
 for details (including vbl_logger.c, the DRM vblank logger used to
 correlate presentation timestamps with real vblanks).
 
+tvjp-surface-trace is the tvjp binary built with the `surface-trace`
+feature (see src/surface_trace.rs). It records, per Wayland surface
+commit, which surface Chrome draws its video on and which route the
+buffer took (dmabuf passthrough vs RGBA readback), as CSV. Run it
+exactly like tvjp, with TVJP_SURFACE_TRACE=1 (or a CSV path):
+
+  TVJP_SURFACE_TRACE=1 tvjp-surface-trace --channels ... --web <channel>
+
+The CSV defaults to ~/.local/share/tvjp/surface-trace.csv (one row per
+surface create/destroy/role/commit; commit rows carry the surface id,
+parent id, role, buffer id/type/size/format/modifier, route, and
+read/desc/total timings in microseconds). The default tvjp binary
+contains no measurement code; use this binary when the surface route
+is what is being measured. See docs/measurements/dmabuf-feedback/ in
+the source repository for the archived samples and their conclusions.
+
 State lives under /tmp/tvjp-gui-debug/ (state, shots/, logs/, dumps/).
 
 The app itself also has diagnostics: `tvjp --diagnostics` prints
@@ -263,7 +296,10 @@ Description: Debugging tools for TVJP
  takes screenshots, clicks with automatic frame-offset calibration,
  and collects diagnostics. See tvjp-gui-debug --help. Also ships
  tvjp-host-present-probe, which measures the host Wayland compositor's
- commit -> presented latency with wp_presentation feedback.
+ commit -> presented latency with wp_presentation feedback, and
+ tvjp-surface-trace, a tvjp build with the surface-trace feature that
+ records which Wayland surface Chrome draws video on and which route
+ (dmabuf passthrough vs RGBA readback) each buffer takes.
 EOF
 
 cat > "$STAGE_DEBUG/DEBIAN/copyright" <<EOF
@@ -295,7 +331,7 @@ echo "-- verify: no personal paths / hostname in staged text files"
 # personal path or hostname literal appears in this script. Docs use
 # "$HOME" as a placeholder for the home dir, which the expanded $HOME
 # pattern does not match.
-if grep -rIn -e "$HOME" -e "$(hostname)" "$STAGE_TVJP" "$STAGE_DEBUG" --exclude="tvjp" --exclude="libtvjp_oneseg.so" --exclude="libtvjp.so" --exclude="tvjp-gui-debug" --exclude="tvjp-host-present-probe" 2>/dev/null; then
+if grep -rIn -e "$HOME" -e "$(hostname)" "$STAGE_TVJP" "$STAGE_DEBUG" --exclude="tvjp" --exclude="libtvjp_oneseg.so" --exclude="libtvjp.so" --exclude="tvjp-gui-debug" --exclude="tvjp-host-present-probe" --exclude="tvjp-surface-trace" 2>/dev/null; then
     echo "error: personal paths found in staged files" >&2
     exit 1
 fi

@@ -88,12 +88,16 @@
 //! Compiled only with the `wayland` feature (opt-in, like `cef` /
 //! `servo`): `cargo build --features wayland`.
 use std::collections::HashMap;
+#[cfg(feature = "surface-trace")]
+use std::collections::HashSet;
 use std::os::unix::io::{BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::passthrough_trace::PassthroughTrace;
+#[cfg(feature = "surface-trace")]
+use crate::surface_trace::SurfaceTrace;
 
 use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
@@ -909,6 +913,19 @@ struct CompositorState {
     /// releases the oldest: Chrome must not reuse a buffer the
     /// host still displays. Ordered by frame serial.
     pending_release: Vec<(u64, WlBuffer)>,
+    /// Per-surface commit trace (TVJP_SURFACE_TRACE), if enabled:
+    /// one row per surface commit / create / destroy / role
+    /// assignment, with the route the buffer took (passthrough /
+    /// RGBA / skip) and the readback / blit timings. Measurement
+    /// only; `None` when tracing is off. Feature `surface-trace`
+    /// only; the default build has no such field.
+    #[cfg(feature = "surface-trace")]
+    surface_trace: Option<SurfaceTrace>,
+    /// wl_surface ids that received an xdg_popup role (popups are
+    /// not tracked as subsurfaces, so the role needs its own set).
+    /// Feature `surface-trace` only.
+    #[cfg(feature = "surface-trace")]
+    popup_surfaces: HashSet<ObjectId>,
 }
 
 fn mmap_shm(fd: &OwnedFd, size: i32) -> Option<(usize, usize)> {
@@ -1525,6 +1542,10 @@ fn run_server(
         dmabuf_unavailable: false,
         dmabuf_device: None,
         pending_release: Vec::new(),
+        #[cfg(feature = "surface-trace")]
+        surface_trace: SurfaceTrace::from_env(),
+        #[cfg(feature = "surface-trace")]
+        popup_surfaces: HashSet::new(),
     };
     loop {
         while let Some(stream) = socket.accept()? {
@@ -1760,12 +1781,98 @@ impl CompositorState {
         }
     }
 
+    /// Role of a surface for the surface trace: the toplevel
+    /// surface, a subsurface (has a parent), an xdg_popup surface,
+    /// or anything else (e.g. Chrome's cursor surface).
+    /// Feature `surface-trace` only.
+    #[cfg(feature = "surface-trace")]
+    fn surface_role(&self, id: &ObjectId, parent: &Option<ObjectId>) -> &'static str {
+        if self.toplevel.as_ref().map(|t| t.wl_surface.clone()) == Some(id.clone()) {
+            "toplevel"
+        } else if parent.is_some() {
+            "subsurface"
+        } else if self.popup_surfaces.contains(id) {
+            "popup"
+        } else {
+            "other"
+        }
+    }
+
+    /// Record a non-commit surface event (create / destroy / role
+    /// assignment) in the surface trace, if enabled. Role, parent
+    /// and offset are read from the current surface state, so call
+    /// this after the state change (role) or before the removal
+    /// (destroy); at creation the role is still "other".
+    /// Feature `surface-trace` only.
+    #[cfg(feature = "surface-trace")]
+    fn log_surface_event(&mut self, kind: &str, id: &ObjectId) {
+        if self.surface_trace.is_none() {
+            return;
+        }
+        let (parent, offset) = self
+            .surfaces
+            .get(id)
+            .map(|s| (s.parent.clone(), s.offset))
+            .unwrap_or((None, (0, 0)));
+        let role = self.surface_role(id, &parent);
+        let parent_id = parent
+            .as_ref()
+            .map(|p| format!("{p:?}"))
+            .unwrap_or_default();
+        let serial = self.shared.lock().unwrap().serial;
+        let row = crate::surface_trace::Row {
+            kind,
+            surface_id: format!("{id:?}"),
+            parent_id,
+            role,
+            off_x: offset.0,
+            off_y: offset.1,
+            serial,
+            ..Default::default()
+        };
+        if let Some(t) = self.surface_trace.as_mut() {
+            t.record(&row);
+        }
+    }
+
     fn commit_surface(&mut self, surface: &WlSurface) {
         let id = surface.id();
+        // Surface-trace timing (measurement only, feature
+        // `surface-trace`): the whole call is timed; the row
+        // fields are filled in by the branches below and recorded
+        // before the frame callback.
+        #[cfg(feature = "surface-trace")]
+        let t0 = Instant::now();
         let (pending_buffer, pending_cb, parent) = match self.surfaces.get_mut(&id) {
             Some(s) => (s.pending_buffer.take(), s.pending_cb.take(), s.parent.clone()),
             None => return,
         };
+        #[cfg(feature = "surface-trace")]
+        let role = self.surface_role(&id, &parent);
+        // Surface-trace row fields (measurement only): defaults
+        // for a commit with no new buffer; the branches below
+        // overwrite them.
+        #[cfg(feature = "surface-trace")]
+        let mut route = "no-buffer";
+        #[cfg(feature = "surface-trace")]
+        let mut read_us = 0u64;
+        // No per-step split in the gated build: publish_rgba keeps
+        // its original `()` signature, so the call-site timing
+        // goes into `read_us` (the whole publish_rgba call) and
+        // these stay 0 (see src/surface_trace.rs).
+        #[cfg(feature = "surface-trace")]
+        let materialize_us = 0u64;
+        #[cfg(feature = "surface-trace")]
+        let blit_us = 0u64;
+        #[cfg(feature = "surface-trace")]
+        let mut desc_us = 0u64;
+        #[cfg(feature = "surface-trace")]
+        let mut row_serial = self.shared.lock().unwrap().serial;
+        #[cfg(feature = "surface-trace")]
+        let mut note = String::new();
+        #[cfg(feature = "surface-trace")]
+        let (mut buf_id, mut buf_type, mut buf_w, mut buf_h, mut buf_fmt, mut buf_mod) =
+            (String::new(), "none", 0i32, 0i32, String::new(), String::new());
         // Tell the client which output it is on (once). The output
         // must belong to the same client as the surface.
         if let Some(s) = self.surfaces.get_mut(&id) {
@@ -1781,6 +1888,33 @@ impl CompositorState {
             }
         }
         if let Some(buf) = pending_buffer {
+            // Buffer identity for the surface-trace row.
+            #[cfg(feature = "surface-trace")]
+            match self.buffers.get(&buf.id()) {
+                Some(info) => {
+                    buf_id = format!("{:?}", buf.id());
+                    buf_w = info.width;
+                    buf_h = info.height;
+                    match &info.kind {
+                        BufferKind::Dmabuf { format, planes, .. } => {
+                            buf_type = "dmabuf";
+                            buf_fmt = format!("{format:#x}");
+                            buf_mod = planes
+                                .first()
+                                .map(|p| format!("{:#x}", p.modifier))
+                                .unwrap_or_default();
+                        }
+                        BufferKind::Shm { format, .. } => {
+                            buf_type = "shm";
+                            buf_fmt = format!("{format:?}");
+                        }
+                    }
+                }
+                None => {
+                    buf_id = format!("{:?}", buf.id());
+                    buf_type = "unknown";
+                }
+            }
             // Only the toplevel surface (and its subsurfaces) publish
             // frames. Other surfaces (e.g. Chrome's 24x24 cursor
             // surface) must not replace the video frame.
@@ -1792,6 +1926,11 @@ impl CompositorState {
                 || parent.is_some();
             if !is_video_surface {
                 log::debug!("[wl] skip non-toplevel frame from surface={:?}", id);
+                #[cfg(feature = "surface-trace")]
+                {
+                    route = "skip";
+                    note = "non-toplevel".to_string();
+                }
                 buf.release();
             } else if parent.is_none()
                 && self.shared.lock().unwrap().passthrough_consumer
@@ -1806,7 +1945,14 @@ impl CompositorState {
                 // presents it (ReleasePresented) or the bound
                 // below releases the oldest. The frame callback
                 // is still sent immediately below, as before.
-                match self.dmabuf_desc_for(&buf) {
+                #[cfg(feature = "surface-trace")]
+                let t_desc = Instant::now();
+                let desc_opt = self.dmabuf_desc_for(&buf);
+                #[cfg(feature = "surface-trace")]
+                {
+                    desc_us = t_desc.elapsed().as_micros() as u64;
+                }
+                match desc_opt {
                     Some(desc) => {
                         let prev = self
                             .shared
@@ -1856,12 +2002,29 @@ impl CompositorState {
                             let (_, old) = self.pending_release.remove(0);
                             old.release();
                         }
+                        #[cfg(feature = "surface-trace")]
+                        {
+                            route = "passthrough";
+                            row_serial = serial;
+                        }
                     }
                     None => {
                         // Descriptor build failed (fd dup): fall
                         // back to the eager path for this frame.
                         self.shared.lock().unwrap().toplevel_dmabuf_commits += 1;
+                        // Surface-trace timing (feature only):
+                        // the whole publish_rgba call is timed
+                        // here; publish_rgba itself keeps its
+                        // original `()` signature.
+                        #[cfg(feature = "surface-trace")]
+                        let t_pub = Instant::now();
                         self.publish_rgba(&buf, &parent, &id);
+                        #[cfg(feature = "surface-trace")]
+                        {
+                            read_us = t_pub.elapsed().as_micros() as u64;
+                            route = "rgba";
+                            note = "desc-fallback".to_string();
+                        }
                         buf.release();
                     }
                 }
@@ -1883,8 +2046,72 @@ impl CompositorState {
                         }
                     }
                 }
+                #[cfg(feature = "surface-trace")]
+                let t_pub = Instant::now();
                 self.publish_rgba(&buf, &parent, &id);
+                #[cfg(feature = "surface-trace")]
+                {
+                    read_us = t_pub.elapsed().as_micros() as u64;
+                    route = "rgba";
+                    note = if parent.is_some() {
+                        if buf_type == "dmabuf" {
+                            "subsurface-dmabuf"
+                        } else {
+                            "subsurface-shm"
+                        }
+                    } else if buf_type == "dmabuf" {
+                        "toplevel-dmabuf"
+                    } else {
+                        "toplevel-shm"
+                    }
+                    .to_string();
+                }
                 buf.release();
+            }
+        }
+        // Surface-trace row (measurement only): record the commit
+        // before the frame callback is sent.
+        #[cfg(feature = "surface-trace")]
+        if self.surface_trace.is_some() {
+            let total_us = t0.elapsed().as_micros() as u64;
+            let (off_x, off_y) = self
+                .surfaces
+                .get(&id)
+                .map(|s| s.offset)
+                .unwrap_or((0, 0));
+            let parent_id = parent
+                .as_ref()
+                .map(|p| format!("{p:?}"))
+                .unwrap_or_default();
+            let serial = if route == "passthrough" {
+                row_serial
+            } else {
+                self.shared.lock().unwrap().serial
+            };
+            let row = crate::surface_trace::Row {
+                kind: "commit",
+                surface_id: format!("{id:?}"),
+                parent_id,
+                role,
+                off_x,
+                off_y,
+                buffer_id: buf_id,
+                buffer_type: buf_type,
+                width: buf_w,
+                height: buf_h,
+                format: buf_fmt,
+                modifier: buf_mod,
+                route,
+                read_us,
+                materialize_us,
+                blit_us,
+                desc_us,
+                total_us,
+                serial,
+                note,
+            };
+            if let Some(t) = self.surface_trace.as_mut() {
+                t.record(&row);
             }
         }
         if let Some(cb) = pending_cb {
@@ -2914,6 +3141,8 @@ impl Dispatch<WlCompositor, ()> for CompositorState {
                 log::debug!("[wl] create_surface");
                 let surface = data_init.init(id, ());
                 state.surface_client.insert(surface.id(), client.id());
+                #[cfg(feature = "surface-trace")]
+                state.log_surface_event("create", &surface.id());
                 state.surfaces.insert(
                     surface.id(),
                     SurfaceState {
@@ -2977,6 +3206,8 @@ impl Dispatch<WlSurface, ()> for CompositorState {
 
     fn destroyed(state: &mut CompositorState, _client: ClientId, resource: &WlSurface, _data: &()) {
         let id = resource.id();
+        #[cfg(feature = "surface-trace")]
+        state.log_surface_event("destroy", &id);
         state.surfaces.remove(&id);
         state.surface_client.remove(&id);
         if state.toplevel.as_ref().map(|t| t.wl_surface.clone()) == Some(id) {
@@ -3272,6 +3503,8 @@ impl Dispatch<WlSubcompositor, ()> for CompositorState {
                 if let Some(s) = state.surfaces.get_mut(&surface.id()) {
                     s.parent = Some(parent.id());
                 }
+                #[cfg(feature = "surface-trace")]
+                state.log_surface_event("role", &surface.id());
             }
             _ => {}
         }
@@ -3672,8 +3905,10 @@ impl Dispatch<XdgSurface, ()> for CompositorState {
                         state.toplevel_surface = Some(surf);
                         state.toplevel_client = Some(client.id());
                     }
+                    // Clone: the id is also used by the
+                    // feature-gated role logging below.
                     state.toplevel = Some(ToplevelState {
-                        wl_surface: wl_id,
+                        wl_surface: wl_id.clone(),
                         xdg_surface: resource.clone(),
                         toplevel: tl,
                         configured: (0, 0),
@@ -3688,10 +3923,21 @@ impl Dispatch<XdgSurface, ()> for CompositorState {
                     });
                     state.shared.lock().unwrap().fullscreen = true;
                     state.maybe_configure();
+                    #[cfg(feature = "surface-trace")]
+                    state.log_surface_event("role", &wl_id);
                 }
             }
             xdg_surface::Request::GetPopup { id, .. } => {
                 data_init.init(id, ());
+                // Record the popup role: the popup's wl_surface is
+                // the surface of this xdg_surface object. Popups
+                // are not subsurfaces, so without this set the
+                // surface would read as role "other".
+                #[cfg(feature = "surface-trace")]
+                if let Some(wl_id) = state.xdg_surface_to_wl.get(&resource.id()).cloned() {
+                    state.popup_surfaces.insert(wl_id.clone());
+                    state.log_surface_event("role", &wl_id);
+                }
             }
             xdg_surface::Request::AckConfigure { serial } => {
                 if let Some(t) = &mut state.toplevel {
@@ -4463,7 +4709,7 @@ document.addEventListener('click',function(e){window.clicks.push(['doc',e.client
         }
         if !painted {
             failures.push("pixel pattern never painted".to_string());
-        } else if let Some((w, h, rgba, _)) = server.latest_frame(0) {
+        } else if let Some((w, _h, rgba, _)) = server.latest_frame(0) {
             let px = |x: usize, y: usize| -> (u8, u8, u8) {
                 let i = (y * w as usize + x) * 4;
                 (rgba[i], rgba[i + 1], rgba[i + 2])

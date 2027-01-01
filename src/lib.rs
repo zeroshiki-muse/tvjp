@@ -44,6 +44,8 @@ pub mod wayland_embed;
 pub mod wayland_host;
 #[cfg(feature = "wayland")]
 pub mod passthrough_trace;
+#[cfg(feature = "surface-trace")]
+pub mod surface_trace;
 pub mod xwin;
 
 /// C ABI for the shared library (see `ffi.rs`): the stable
