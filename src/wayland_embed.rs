@@ -1499,6 +1499,12 @@ fn run_server(
     dh.create_global::<CompositorState, WlDataDeviceManager, ()>(3, ());
     dh.create_global::<CompositorState, WpCursorShapeManagerV1, ()>(1, ());
     dh.create_global::<CompositorState, ZwpTextInputManagerV3, ()>(1, ());
+    // Phase 3: what this server advertises to Chrome. There is
+    // deliberately no wp_presentation / wp_commit_timing /
+    // wp_tearing_control / linux-drm-syncobj here, so Chrome
+    // cannot bind any of them on this connection (explicit sync
+    // is implicit-sync only on the embedded side).
+    log::info!("[wl] embedded server globals: wl_compositor v6, wl_shm v1, zwp_linux_dmabuf_v1 v4, wl_seat v7, wl_output v4, xdg_wm_base v3, zxdg_decoration_manager_v1 v1, wl_subcompositor v1, wl_data_device_manager v3, wp_cursor_shape_manager_v1 v1, zwp_text_input_manager_v3 v1");
     let socket_name = format!("tvjp-wayland-{}", std::process::id());
     let socket = ListeningSocket::bind(&socket_name)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e:?}")))?;
@@ -1999,8 +2005,23 @@ impl CompositorState {
                         // named serial and older ones; this is
                         // only a backstop for a dead consumer.
                         if self.pending_release.len() > 2 {
-                            let (_, old) = self.pending_release.remove(0);
+                            let (old_serial, old) = self.pending_release.remove(0);
                             old.release();
+                            // Trace event I (phase 2), backstop
+                            // path: at high frame rates this is the
+                            // usual release (ReleasePresented almost
+                            // never matches — the backstop already
+                            // released those serials). Without this
+                            // the embedded-release timeline is empty.
+                            if let Some(trace) = self
+                                .shared
+                                .lock()
+                                .unwrap()
+                                .passthrough_trace
+                                .clone()
+                            {
+                                trace.record_embed_release(old_serial);
+                            }
                         }
                         #[cfg(feature = "surface-trace")]
                         {
@@ -4215,14 +4236,29 @@ impl CompositorState {
                 // with Chrome's small buffer pool that stalls
                 // the whole compositor: the probe saw exactly 3
                 // descriptor publishes and then a frozen page.)
+                let mut released_serials = Vec::new();
                 self.pending_release.retain(|(s, buf)| {
                     if *s <= serial {
                         buf.release();
+                        released_serials.push(*s);
                         false
                     } else {
                         true
                     }
                 });
+                // Trace event I (phase 2): the Chrome buffer is
+                // handed back here, on the embedded-server thread.
+                // This is later than the host release (G): the GUI
+                // drains G in logic() and only then sends this.
+                if !released_serials.is_empty() {
+                    if let Some(trace) =
+                        self.shared.lock().unwrap().passthrough_trace.clone()
+                    {
+                        for s in released_serials {
+                            trace.record_embed_release(s);
+                        }
+                    }
+                }
             }
         }
     }

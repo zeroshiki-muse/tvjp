@@ -3009,7 +3009,7 @@ impl eframe::App for ViewerApp {
                         drop_host = true;
                     }
                     // Attach any buffers whose creation completed.
-                    host.poll_created();
+                    host.poll_created(crate::wayland_host::PollKind::LogicHead);
                 }
                 if drop_host {
                     self.host_passthrough = None;
@@ -3676,7 +3676,7 @@ impl eframe::App for ViewerApp {
         #[cfg(feature = "wayland")]
         if self.current_web.is_some() && !self.is_external_window_channel() {
             if let Some(host) = self.host_passthrough.as_mut() {
-                host.poll_created();
+                host.poll_created(crate::wayland_host::PollKind::UiTail);
             }
         }
         let delay = if self.playing {

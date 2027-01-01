@@ -106,6 +106,25 @@ use wayland_protocols::wp::viewporter::client::wp_viewporter::{self, WpViewporte
 use crate::passthrough_trace::PassthroughTrace;
 use crate::wayland_embed::DmabufDesc;
 
+/// Which GUI pass calls `poll_created` (phase 1): the first poll
+/// in `logic()` (before `present()`) or the second poll at the end
+/// of `ui()` (after `present()` + the egui pass). Recorded in the
+/// poll log so CD can be split by pickup site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollKind {
+    LogicHead,
+    UiTail,
+}
+
+impl PollKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            PollKind::LogicHead => "logic_head",
+            PollKind::UiTail => "ui_tail",
+        }
+    }
+}
+
 /// A host buffer currently owned by the host compositor.
 struct HostBuffer {
     buffer: wayland_client::protocol::wl_buffer::WlBuffer,
@@ -138,6 +157,10 @@ struct HostInner {
     /// Created host buffers awaiting attach on the GUI thread.
     /// serial -> (buffer, width, height).
     created: Vec<(u64, wayland_client::protocol::wl_buffer::WlBuffer, u32, u32)>,
+    /// Last `poll_created` id assigned on the GUI thread (0 =
+    /// no poll yet). The dispatch thread reads it as
+    /// `prev_poll_id` for each `created` event (phase 1).
+    last_poll_id: u64,
     /// Buffer currently attached to the subsurface.
     current: Option<HostBuffer>,
     /// Superseded buffers, still awaiting host release.
@@ -332,6 +355,19 @@ impl Dispatch<wl_buffer::WlBuffer, u64> for HostState {
                 proxy.destroy();
                 return;
             };
+            // Trace event G (phase 2): the host compositor sent
+            // `wl_buffer.release` for this serial. Recorded here,
+            // on the dispatch thread at arrival, unlike
+            // `record_released` (GUI drain in `take_released`).
+            // NOTE: `inner` (the HostInner guard) is already held
+            // by this handler — clone the trace from it. Locking
+            // `state.inner` again here deadlocks: std Mutex is
+            // not reentrant (this stalled the GUI in the weston
+            // smoke run: dispatch stuck -> GUI stuck on HostInner
+            // in poll_created -> no redraw, SIGTERM unnoticed).
+            if let Some(trace) = inner.trace.clone() {
+                trace.record_host_release(serial);
+            }
             // Forget the tracking entry (if it is still the
             // current or a retired buffer) and destroy the host
             // buffer: the compositor is done with it.
@@ -363,6 +399,10 @@ impl Dispatch<ZwpLinuxBufferParamsV1, u64> for HostState {
         let serial = *data;
         match event {
             zwp_linux_buffer_params_v1::Event::Created { buffer } => {
+                // Phase 1: handler-entry time, so the dispatch
+                // cost (lock + queue push) is visible separately
+                // from the compositor round trip (BC).
+                let cb_start = Instant::now();
                 let mut inner = state.inner.lock().unwrap();
                 proxy.destroy();
                 inner.pending_params.remove(&serial);
@@ -371,6 +411,7 @@ impl Dispatch<ZwpLinuxBufferParamsV1, u64> for HostState {
                     inner.pending.remove(&serial);
                     return;
                 }
+                let prev_poll_id = inner.last_poll_id;
                 let created_now = match inner.pending.remove(&serial) {
                     Some((w, h, _)) => {
                         inner.created.push((serial, buffer, w, h));
@@ -383,6 +424,8 @@ impl Dispatch<ZwpLinuxBufferParamsV1, u64> for HostState {
                         false
                     }
                 };
+                let queue_len = inner.created.len();
+                let push = Instant::now();
                 // Trace event C (buffer_created): only when the
                 // buffer actually joins the created queue. A
                 // post-timeout creation has no pending row any
@@ -392,6 +435,13 @@ impl Dispatch<ZwpLinuxBufferParamsV1, u64> for HostState {
                 if created_now {
                     if let Some(trace) = trace {
                         trace.record_c(serial);
+                        trace.record_created_push(
+                            serial,
+                            cb_start,
+                            push,
+                            queue_len,
+                            prev_poll_id,
+                        );
                     }
                 }
             }
@@ -640,6 +690,30 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u64> for HostSta
                 }
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, u64> for HostState {
+    fn event(
+        state: &mut HostState,
+        _proxy: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        data: &u64,
+        _conn: &Connection,
+        _qhandle: &QueueHandle<HostState>,
+    ) {
+        // Phase 2, event H: the `wl_surface.frame` callback for
+        // this commit fired. `callback_data` is the compositor's
+        // callback timestamp in milliseconds — a different
+        // quantity from the presentation time (F), so it is kept
+        // separate (see `record_frame_cb`).
+        if let wl_callback::Event::Done { callback_data } = event {
+            let serial = *data;
+            let trace = state.inner.lock().unwrap().trace.clone();
+            if let Some(trace) = trace {
+                trace.record_frame_cb(serial, callback_data);
+            }
         }
     }
 }
@@ -972,6 +1046,43 @@ impl HostPassthrough {
         let (globals, mut queue) = registry_queue_init::<HostState>(&conn)
             .map_err(|e| format!("host registry init: {e:?}"))?;
         let qh = queue.handle();
+        // Phase 2/3 (CD/EF investigation): dump the host's
+        // advertised globals and probe the latency-relevant
+        // protocols. Observation only: each probe binds the
+        // manager and immediately drops it; nothing is
+        // configured and no behaviour changes.
+        globals.contents().with_list(|list| {
+            for g in list {
+                log::info!(
+                    "[wl] host global: {} v{} (name {})",
+                    g.interface,
+                    g.version,
+                    g.name
+                );
+            }
+        });
+        // Probe advertisement from the globals list, without
+        // binding: binding a manager would need a `Dispatch` impl
+        // for HostState for each type (factory interfaces with no
+        // events), and advertisement is the only question here.
+        let advertised: std::collections::HashSet<String> = globals
+            .contents()
+            .clone_list()
+            .into_iter()
+            .map(|g| g.interface)
+            .collect();
+        for label in [
+            "wp_presentation",
+            "wp_commit_timing_manager_v1",
+            "wp_tearing_control_manager_v1",
+            "wp_linux_drm_syncobj_manager_v1",
+            "zwp_linux_explicit_synchronization_v1",
+        ] {
+            log::info!(
+                "[wl] host protocol probe: {label} advertised={}",
+                advertised.contains(label)
+            );
+        }
         let compositor: wl_compositor::WlCompositor = globals
             .bind(&qh, 1..=6, ())
             .map_err(|e| format!("host wl_compositor missing: {e:?}"))?;
@@ -1056,6 +1167,7 @@ impl HostPassthrough {
             pending: HashMap::new(),
             pending_params: HashMap::new(),
             created: Vec::new(),
+            last_poll_id: 0,
             current: None,
             retired: Vec::new(),
             supported: HashSet::new(),
@@ -1215,13 +1327,26 @@ impl HostPassthrough {
     }
 
     /// Attach any host buffers whose creation completed, at the
-    /// current geometry. Call once per GUI frame.
-    pub fn poll_created(&mut self) {
-        let created = {
+    /// current geometry. Called twice per GUI frame: once in
+    /// `logic()` (`PollKind::LogicHead`) and once at the end of
+    /// `ui()` (`PollKind::UiTail`). Every call is recorded in the
+    /// poll log, including empty polls: the poll timeline is what
+    /// CD is measured against (phase 1).
+    pub fn poll_created(&mut self, kind: PollKind) {
+        let poll_start = Instant::now();
+        let (poll_id, queue_len, created) = {
             let mut inner = self.inner.lock().unwrap();
-            std::mem::take(&mut inner.created)
+            inner.last_poll_id += 1;
+            let id = inner.last_poll_id;
+            let queue_len = inner.created.len();
+            let created = std::mem::take(&mut inner.created);
+            (id, queue_len, created)
         };
+        let serials: Vec<u64> = created.iter().map(|(s, _, _, _)| *s).collect();
         if created.is_empty() {
+            if let Some(trace) = &self.trace {
+                trace.record_poll(poll_id, kind.as_str(), poll_start, Instant::now(), queue_len, &[]);
+            }
             return;
         }
         for (serial, buffer, w, h) in created {
@@ -1262,6 +1387,18 @@ impl HostPassthrough {
             if let Some(trace) = &self.trace {
                 trace.record_e(serial);
             }
+            // Request a frame callback for this commit (phase 2,
+            // event H): the compositor sends `done` when it starts
+            // the frame after this commit. The callback object is
+            // dropped on purpose (like the presentation feedback
+            // object): it stays alive in the queue until the event
+            // arrives. NOTE: a frame callback is also a redraw
+            // hint to the compositor, so this is a (small)
+            // measurement perturbation, not a zero-cost observation.
+            // (Patch 5 disabled this while isolating the smoke
+            // stall; the culprit was the Release-handler deadlock
+            // fixed above, not the callback, so it is re-enabled.)
+            let _frame_cb = self.surface.frame(&self.qh, serial);
             let mut inner = self.inner.lock().unwrap();
             if let Some(old) = inner.current.take() {
                 inner.retired.push(old);
@@ -1274,6 +1411,16 @@ impl HostPassthrough {
             inner.visible = true;
         }
         let _ = self.conn.flush();
+        if let Some(trace) = &self.trace {
+            trace.record_poll(
+                poll_id,
+                kind.as_str(),
+                poll_start,
+                Instant::now(),
+                queue_len,
+                &serials,
+            );
+        }
     }
 
     /// Update the tile geometry without a new frame (resize /

@@ -120,12 +120,45 @@ use std::time::Instant;
 /// CSV header, in column order (see the module docs).
 pub const CSV_HEADER: &str = "frame_id,buffer_id,width,height,A_us,B_us,C_us,D_us,E_us,F_us,AB_us,BC_us,CD_us,DE_us,EF_us,AF_us,status,threads,fb_refresh_ns,fb_seq,fb_flags";
 
+/// Sidecar header: one row per `poll_created` call (GUI thread),
+/// including empty polls. `serials` is `;`-separated, in queue order.
+pub const POLL_CSV_HEADER: &str =
+    "poll_id,poll_kind,start_us,end_us,queue_len_at_start,collected_n,serials";
+
+/// Sidecar header: one row per host `created` event (dispatch
+/// thread). `cb_start_us` is dispatch-handler entry, `push_us` is
+/// when the buffer joined the created queue, `prev_poll_id` is the
+/// last poll that ran before this event.
+pub const CREATED_CSV_HEADER: &str =
+    "serial,cb_start_us,push_us,dispatch_thread,queue_len_at_push,prev_poll_id";
+
+/// Sidecar header: EF decomposition events (see the module docs).
+/// `event` is `host_release` (G), `frame_cb` (H) or `embed_release`
+/// (I); `detail` is the compositor callback timestamp in ms for
+/// `frame_cb`, empty otherwise.
+pub const EF_CSV_HEADER: &str = "event,serial,t_us,thread,detail";
+
 /// The `wp_presentation_feedback::Event::Presented` fields that
 /// are not the timestamp: `refresh` is the compositor's prediction
 /// of nanoseconds until the next output refresh (0 = no prediction),
 /// `seq` is the output's presentation sequence number, `flags` is
 /// the `wp_presentation_feedback::Kind` bitmask (vsync 0x1,
 /// hw_clock 0x2, hw_completion 0x4, zero_copy 0x8).
+///
+/// # CD/EF sidecar files (2027-01-01 investigation)
+///
+/// The main CSV is unchanged (existing parsers keep working). Three
+/// sidecar CSVs sit next to it, joined to the main CSV by serial
+/// (poll rows by `poll_id`):
+///
+/// - `<stem>-poll.csv`: one row per `poll_created` call, including
+///   empty polls (the poll timeline is what CD is measured against).
+/// - `<stem>-created.csv`: one row per host `created` event, with
+///   the dispatch-thread callback time, the queue-push time, the
+///   queue depth at push, and the previous poll id.
+/// - `<stem>-ef.csv`: host `wl_buffer.release` arrival (G),
+///   `wl_surface.frame` callback done (H) and embedded-server
+///   release of the Chrome buffer (I), one row per event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeedbackMeta {
     pub refresh_ns: u32,
@@ -316,6 +349,16 @@ struct TraceInner {
     stats_capped: bool,
     writer: BufWriter<std::fs::File>,
     rows_written: u64,
+    /// Poll-log writer (`<stem>-poll.csv`), if created.
+    poll_writer: Option<BufWriter<std::fs::File>>,
+    /// Created-event writer (`<stem>-created.csv`), if created.
+    created_writer: Option<BufWriter<std::fs::File>>,
+    /// EF-event writer (`<stem>-ef.csv`), if created.
+    ef_writer: Option<BufWriter<std::fs::File>>,
+    /// Rows written to each sidecar (flushed every 512 rows).
+    poll_rows: u64,
+    created_rows: u64,
+    ef_rows: u64,
     counts: Counts,
     /// Events for serials with no pending row (arrived after the
     /// row was finalised, e.g. feedback after trace finish).
@@ -406,6 +449,21 @@ fn describe_interval(name: &str, samples: &[u64], out: &mut String) {
 }
 
 impl PassthroughTrace {
+    /// Create one sidecar CSV next to the main CSV (`<stem>-<tag>.csv`
+    /// with `header` as its first line). A sidecar that cannot be
+    /// created is `None`: the main trace keeps working, and the
+    /// record methods below become no-ops for that sidecar.
+    fn create_sidecar(csv_path: &Path, tag: &str, header: &str) -> Option<BufWriter<std::fs::File>> {
+        let stem = csv_path.file_stem()?.to_str()?;
+        let path = csv_path.with_file_name(format!("{stem}-{tag}.csv"));
+        let file = std::fs::File::create(&path).ok()?;
+        let mut writer = BufWriter::new(file);
+        writeln!(writer, "{header}").ok()?;
+        writer.flush().ok()?;
+        log::info!("[wl] passthrough trace sidecar: {}", path.display());
+        Some(writer)
+    }
+
     fn create(csv_path: PathBuf) -> Result<Self, String> {
         let stats_path = csv_path.with_extension("stats.txt");
         let file = std::fs::File::create(&csv_path)
@@ -416,6 +474,9 @@ impl PassthroughTrace {
         writer
             .flush()
             .map_err(|e| format!("cannot write {}: {e}", csv_path.display()))?;
+        let poll_writer = Self::create_sidecar(&csv_path, "poll", POLL_CSV_HEADER);
+        let created_writer = Self::create_sidecar(&csv_path, "created", CREATED_CSV_HEADER);
+        let ef_writer = Self::create_sidecar(&csv_path, "ef", EF_CSV_HEADER);
         Ok(Self {
             epoch: Instant::now(),
             mono_epoch_ns: mono_ns_now(),
@@ -430,6 +491,12 @@ impl PassthroughTrace {
                 stats_capped: false,
                 writer,
                 rows_written: 0,
+                poll_writer,
+                created_writer,
+                ef_writer,
+                poll_rows: 0,
+                created_rows: 0,
+                ef_rows: 0,
                 counts: Counts {
                     presented: 0,
                     discarded: 0,
@@ -520,6 +587,132 @@ impl PassthroughTrace {
 
     fn now_us(&self) -> u64 {
         self.epoch.elapsed().as_micros() as u64
+    }
+
+    /// Microseconds since the trace epoch for an arbitrary
+    /// `Instant` (saturating: an instant before the epoch, which
+    /// cannot happen for events recorded after trace creation,
+    /// maps to 0 instead of panicking).
+    fn us_since_epoch(&self, t: Instant) -> u64 {
+        t.saturating_duration_since(self.epoch).as_micros() as u64
+    }
+
+    /// One `poll_created` call (GUI thread): `kind` is
+    /// `logic_head` (logic()) or `ui_tail` (end of ui()).
+    /// `serials` are the buffers taken from the queue, in order.
+    /// Empty polls are recorded too: the poll timeline is what
+    /// CD is measured against.
+    pub fn record_poll(
+        &self,
+        poll_id: u64,
+        kind: &str,
+        start: Instant,
+        end: Instant,
+        queue_len: usize,
+        serials: &[u64],
+    ) {
+        let start_us = self.us_since_epoch(start);
+        let end_us = self.us_since_epoch(end);
+        let serials_s = serials
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .join(";");
+        let mut inner = self.inner.lock().unwrap();
+        // Bump the counter before borrowing the writer out of
+        // `inner`: holding `w` while touching another field of
+        // `inner` is a borrow conflict through the MutexGuard.
+        inner.poll_rows += 1;
+        let n = inner.poll_rows;
+        let Some(w) = inner.poll_writer.as_mut() else {
+            return;
+        };
+        let _ = writeln!(
+            w,
+            "{poll_id},{kind},{start_us},{end_us},{queue_len},{},{serials_s}",
+            serials.len()
+        );
+        if n % FLUSH_EVERY_ROWS == 0 {
+            let _ = w.flush();
+        }
+    }
+
+    /// One host `created` event (dispatch thread): `cb_start` is
+    /// dispatch-handler entry, `push` is when the buffer joined
+    /// the created queue, `queue_len` the queue depth after the
+    /// push, `prev_poll_id` the last poll that ran before this
+    /// event. Called on the dispatch thread, so the thread tag is
+    /// taken here.
+    pub fn record_created_push(
+        &self,
+        serial: u64,
+        cb_start: Instant,
+        push: Instant,
+        queue_len: usize,
+        prev_poll_id: u64,
+    ) {
+        let cb_start_us = self.us_since_epoch(cb_start);
+        let push_us = self.us_since_epoch(push);
+        let tag = thread_tag();
+        let mut inner = self.inner.lock().unwrap();
+        inner.created_rows += 1;
+        let n = inner.created_rows;
+        let Some(w) = inner.created_writer.as_mut() else {
+            return;
+        };
+        let _ = writeln!(
+            w,
+            "{serial},{cb_start_us},{push_us},{tag},{queue_len},{prev_poll_id}"
+        );
+        if n % FLUSH_EVERY_ROWS == 0 {
+            let _ = w.flush();
+        }
+    }
+
+    /// EF sidecar event (host release / frame callback /
+    /// embedded-server release). One row per event; the join key
+    /// to the main CSV is the serial.
+    fn record_ef_event(&self, event: &str, serial: u64, detail: &str) {
+        let now = self.now_us();
+        let tag = thread_tag();
+        let mut inner = self.inner.lock().unwrap();
+        inner.ef_rows += 1;
+        let n = inner.ef_rows;
+        let Some(w) = inner.ef_writer.as_mut() else {
+            return;
+        };
+        let _ = writeln!(w, "{event},{serial},{now},{tag},{detail}");
+        if n % FLUSH_EVERY_ROWS == 0 {
+            let _ = w.flush();
+        }
+    }
+
+    /// Event G: the host compositor sent `wl_buffer.release` for
+    /// `serial` (dispatch thread, at arrival). Unlike
+    /// `record_released` (GUI drain in `take_released`), this is
+    /// the arrival time, so E->G is the true commit->release time.
+    pub fn record_host_release(&self, serial: u64) {
+        self.record_ef_event("host_release", serial, "");
+    }
+
+    /// Event H: the `wl_surface.frame` callback for `serial`
+    /// fired (dispatch thread). `callback_data_ms` is the
+    /// compositor's callback timestamp in milliseconds. The
+    /// callback time and the presentation time (F) are different
+    /// clocks/quantities: do not equate them.
+    pub fn record_frame_cb(&self, serial: u64, callback_data_ms: u32) {
+        self.record_ef_event("frame_cb", serial, &callback_data_ms.to_string());
+    }
+
+    /// Event I: the embedded server released the Chrome buffer
+    /// for `serial` back to Chrome (embedded-server thread).
+    /// Two paths: the `ReleasePresented` handler (GUI drained G
+    /// in logic() and sent this — later than G), and the
+    /// backstop in `commit_surface` (oldest held buffer released
+    /// once >2 are held — the usual path at high frame rates,
+    /// where ReleasePresented almost never matches).
+    pub fn record_embed_release(&self, serial: u64) {
+        self.record_ef_event("embed_release", serial, "");
     }
 
     /// Convert a `wp_presentation` timestamp (nanoseconds in the
@@ -887,6 +1080,15 @@ impl PassthroughTrace {
             }
         }
         let _ = inner.writer.flush();
+        if let Some(w) = inner.poll_writer.as_mut() {
+            let _ = w.flush();
+        }
+        if let Some(w) = inner.created_writer.as_mut() {
+            let _ = w.flush();
+        }
+        if let Some(w) = inner.ef_writer.as_mut() {
+            let _ = w.flush();
+        }
         let stats = Self::stats_text(&inner);
         if let Err(e) = std::fs::write(&self.stats_path, &stats) {
             log::warn!(
@@ -1099,6 +1301,47 @@ mod tests {
         let csv2 = read_csv(&trace2);
         let row2 = csv2.trim_end().lines().nth(1).unwrap();
         assert_eq!(row2.split(',').nth(16).unwrap(), "pending");
+    }
+
+    #[test]
+    fn cd_ef_sidecars_record_rows() {
+        // Phase 1/2 sidecars: poll rows (incl. empty polls),
+        // created rows and EF event rows land in their files with
+        // the documented headers, joined by serial / poll_id.
+        let (trace, dir) = test_trace();
+        let start = std::time::Instant::now();
+        trace.record_poll(1, "logic_head", start, start, 0, &[]);
+        trace.record_poll(2, "ui_tail", start, start, 1, &[42]);
+        trace.record_created_push(42, start, start, 1, 1);
+        trace.record_host_release(42);
+        trace.record_frame_cb(42, 12345);
+        trace.record_embed_release(42);
+        drop(trace);
+        let read = |name: &str| {
+            let mut s = String::new();
+            std::fs::File::open(dir.0.join(name))
+                .unwrap()
+                .read_to_string(&mut s)
+                .unwrap();
+            s
+        };
+        let poll = read("trace-poll.csv");
+        assert!(poll.starts_with(POLL_CSV_HEADER), "poll header: {poll}");
+        assert!(poll.contains("1,logic_head,"), "empty logic poll row: {poll}");
+        assert!(poll.contains("2,ui_tail,"), "ui poll row: {poll}");
+        assert!(poll.contains(",42"), "poll serial list: {poll}");
+        let created = read("trace-created.csv");
+        assert!(created.starts_with(CREATED_CSV_HEADER), "created header: {created}");
+        assert!(created.contains("42,"), "created row: {created}");
+        assert!(created.ends_with(",1,1
+"), "created queue_len/prev_poll: {created}");
+        let ef = read("trace-ef.csv");
+        assert!(ef.starts_with(EF_CSV_HEADER), "ef header: {ef}");
+        assert!(ef.contains("host_release,42,"), "host_release row: {ef}");
+        assert!(ef.contains("frame_cb,42,"), "frame_cb row: {ef}");
+        assert!(ef.contains(",12345
+"), "frame_cb callback_data: {ef}");
+        assert!(ef.contains("embed_release,42,"), "embed_release row: {ef}");
     }
 
     #[test]
