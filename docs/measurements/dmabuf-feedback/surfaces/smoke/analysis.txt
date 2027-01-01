@@ -1,0 +1,19 @@
+== smoke: 1487 surface rows ==
+-- surface inventory --
+  surface ObjectId(wl_surface@18[0], 19): role=other parent=- span=28.7s events={'create': 1, 'destroy': 1}
+  surface ObjectId(wl_surface@12[1], 12): role=other parent=- span=28.4s events={'create': 1, 'destroy': 1}
+  surface ObjectId(wl_surface@14[1], 14): role=other parent=- span=28.4s events={'create': 1, 'destroy': 1}
+  surface ObjectId(wl_surface@19[0], 22): role=toplevel parent=- span=26.9s events={'create': 1, 'role': 1, 'commit': 1424, 'destroy': 1}
+  surface ObjectId(wl_surface@7[0], 28): role=subsurface parent=ObjectId(wl_surface@19[0], 22) span=26.7s events={'create': 1, 'role': 1, 'commit': 51, 'destroy': 1}
+-- commits: 1475 --
+  surface ObjectId(wl_surface@19[0], 22) role=toplevel: routes={'no-buffer': 4, 'passthrough': 1420} buftypes={'none': 4, 'dmabuf': 1420} sizes={'960x542': 1420} offs={'(0,0)': 1424}
+    interval ms: n=1423 avg=18.8 med=18.97 p95=21.338 max=300.793
+    passthrough desc_us: n=1420 avg=2.5 med=2 p95=7 max=75
+    passthrough total_us: n=1420 avg=19.8 med=16 p95=40 max=156
+  surface ObjectId(wl_surface@7[0], 28) role=subsurface: routes={'rgba': 50, 'no-buffer': 1} buftypes={'dmabuf': 50, 'none': 1} sizes={'494x59': 50} offs={'(233,45)': 51}
+    interval ms: n=50 avg=90.1 med=17.185 p95=26.951 max=3684.34
+    rgba read_us: n=50 avg=1922.3 med=1334 p95=3555 max=16668
+    rgba materialize_us: n=50 avg=1399.6 med=1147 p95=4124 max=5082
+    rgba blit_us: n=50 avg=157.3 med=158 p95=361 max=702
+    rgba total_us: n=50 avg=3494.8 med=2687 p95=5957 max=21957
+-- no beacon.log --

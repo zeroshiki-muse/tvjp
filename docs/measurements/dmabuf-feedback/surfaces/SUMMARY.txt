@@ -1,0 +1,104 @@
+# tvjp Chrome video-surface investigation — samples summary
+# 2027-01-01, main HEAD 31ce2aa + measurement code only (no commits).
+# Measurement binary: ~/tvjp-surfaces/target/release/tvjp (0.7.2).
+# Host: real-session Mutter (GNOME Shell 50.1, Wayland), Intel Haswell iGPU.
+# Control: nested headless weston 14.0.2 (GL renderer), same binary.
+#
+# CONCLUSION (short version)
+# - Chrome draws its video on the TOPLEVEL surface (960x542 dmabuf),
+#   NOT on a subsurface. No video-sized subsurface exists in any run.
+# - The only subsurface is a 494x59 Chrome startup transient at
+#   (233,45): ~50 commits in the first ~4.5 s, then silent. It appears
+#   identically in the no-video baseline, so it is not video.
+# - On this Mutter, dmabuf passthrough is INACTIVE for every surface:
+#   the host dmabuf-feedback format table arrives with its fd offset
+#   at the end (offset_before=2560, size=2560, bytes_read=0), so
+#   parse_format_table() reads 0 pairs and HostPassthrough falls back
+#   to the RGBA texture path. Mutter DOES advertise 160 formats; tvjp
+#   just never reads them (SCM_RIGHTS shared-offset gotcha; weston
+#   rewinds its fd to 0, Mutter does not).
+# - Hence on the real desktop every frame — video included — takes the
+#   RGBA readback route (~2.7 ms/frame for the 960x542 toplevel).
+#   The video IS on the passthrough-eligible surface, so fixing the
+#   fd-offset read would make video passthrough without any surface
+#   routing change. (Proposal only; not implemented.)
+#
+# FILES
+#   framelag/   no-video baseline, real Mutter, 60 s
+#               surface-trace.csv (3525 rows), trace.csv (header only:
+#               0 passthrough frames), trace.stats.txt, analysis.txt
+#   vidfull/    fullscreen video (1280x720 testsrc2, 30 fps, 60 s loop),
+#               real Mutter, 80 s, phases playing 0-50 s / paused 50-65 s
+#               / playing 65-80 s. beacon.log = requestVideoFrameCallback
+#               beacons (1668). surface-trace.csv, trace.csv (header
+#               only), trace.stats.txt, analysis.txt
+#   vidframe/   windowed video (640x360 inside an iframe at (140,80)),
+#               real Mutter, 80 s, same phases. beacon.log (1798).
+#   smoke/      nested-weston validation run (framelag, ~37 s):
+#               toplevel 1420/1424 passthrough, subsurface 50 rgba.
+#   fbprobe-mutter.txt  host dmabuf-feedback events on the real Mutter
+#               (RUST_LOG=debug): format_table size=2560, offset 2560,
+#               0 pairs parsed, "no dmabuf formats".
+#   fbprobe-weston.txt  same probe on nested weston (control):
+#               size=2432, offset 0, 152 pairs, "passthrough active".
+#
+# KEY NUMBERS (real Mutter)
+#   toplevel 960x542 dmabuf, route rgba in 100% of commits:
+#     framelag: 3453 rgba, read avg 2355 us, total avg 2372 us
+#     vidfull:  1675 rgba, read avg 2771 us, total avg 2785 us
+#     vidframe: 1809 rgba, read avg 2741 us, total avg 2755 us
+#   toplevel commit rate: ~56/s (framelag rAF page) / ~27/s while a
+#   30 fps video plays / ~0.2-0.4/s while the video is paused.
+#   rVFC beacon -> nearest commit: vidfull 1667/1668 toplevel,
+#   vidframe 1792/1798 toplevel (remainder: the transient subsurface).
+#   subsurface 494x59 @ (233,45): 50-56 rgba commits, all within the
+#   first ~4.5 s of the run; read ~1.2 ms, materialize 0 us on Mutter
+#   (no descriptor to materialize — see below), blit ~0.17 ms.
+#   NOTE: materialize_us is 0 on Mutter because no passthrough
+#   descriptor ever exists; on weston (smoke) it averaged ~1.4 ms.
+#
+# MEASUREMENT CODE (worktree ~/tvjp-surfaces, branch surf/investigate,
+# HEAD 31ce2aa, NOT committed)
+#   src/surface_trace.rs (new): TVJP_SURFACE_TRACE, one CSV row per
+#     surface event (create/destroy/role/commit) with surface/parent/
+#     role/offset/buffer/route + read/materialize/blit/desc/total us.
+#     Fields are CSV-quoted (ObjectId Debug contains a comma).
+#   src/wayland_embed.rs: trace hooks in commit_surface (route +
+#     timings; publish_rgba now returns (read, materialize, blit)),
+#     create/destroy/get_subsurface/get_toplevel/get_popup.
+#   src/wayland_host.rs: debug-only logging of the host dmabuf-feedback
+#     events and of parse_format_table's fd offset / bytes read
+#     (added to diagnose why Mutter yields 0 formats; logging only).
+#   src/lib.rs: `pub mod surface_trace` under the wayland feature.
+# Test assets: /tmp/surf-measure/ (testvideo.mp4, vidfull.html,
+#   vidframe.html, vidinner.html, channels.toml, beacon-collector.py,
+#   run-measure-surf.sh, analyze-surfaces.py, subsurface-times.py).
+#
+# BUILD / TEST (worktree, 2027-01-01)
+#   cargo check: PASS. cargo test (debug): lib 156 passed / 0 failed /
+#   20 ignored (+1 ignored integration test). cargo test --workspace
+#   --release: 163 passed (156 tvjp lib incl. 3 surface_trace tests +
+#   7 tv-player) / 0 failed / 21 ignored. (Earlier "161" was the
+#   workspace total without the 2 new surface_trace tests: 154 lib + 7.)
+#   clippy --workspace --release --all-targets: 0 errors; tvjp lib 69
+#   warnings, all pre-existing except 1 (surface_trace is_multiple_of,
+#   fixed; 0 refs to surface_trace.rs on re-check). Release binary
+#   rebuilt 11:39 JST after that one-line style fix (same behaviour).
+#   Release binary: ~/tvjp-surfaces/target/release/tvjp,
+#   --diagnostics: 0.7.2 / 31ce2aa / wayland=true, Chrome 159.0.8154.107.
+#
+# NOTES / UNVERIFIED
+# - The 494x59 subsurface's exact Chrome UI identity is not
+#   established (only that it is a startup transient, not video).
+# - The fd-offset fix (seek to 0 before reading the format table)
+#   is PROPOSED ONLY, not implemented or verified to activate
+#   passthrough on Mutter (the offset/size evidence makes it very
+#   likely, but it was not run).
+# - No passthrough latency (A-F) numbers exist for the real Mutter:
+#   the passthrough trace is empty there because no descriptor was
+#   ever published. Weston's A-F numbers are in smoke/trace.stats.txt.
+# - The 8 s beacon gap at the start of vidfull (before the scheduled
+#   15 s pause) is not fully explained (probably video/driver startup);
+#   the 15 s gap matches the scheduled pause exactly.
+# - Live tvjp session PID 1767799 was already gone when checked
+#   (10:41 JST); nothing of Kimura's was touched or killed.

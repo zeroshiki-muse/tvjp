@@ -1,0 +1,202 @@
+=== 2027-01-01T16:10:58+09:00 start ===
+live tvjp before: 
+live tvjp before:     PID     ELAPSED CMD
+tvjp pid 2471086 channel framelag secs 60
+warm-up done after 3s, surface rows: 65
+per-thread CPU over 60.2s window (CLK_TCK=100), tvjp test instance only (not Chrome)
+total tvjp process CPU: 13.3%
+  tvjp                 tid=2471086   8.0% (ticks +481)
+  wayland-embed        tid=2471117   2.3% (ticks +136)
+  wayland-host         tid=2471137   1.0% (ticks +63)
+  smithay-clipboa      tid=2471105   1.0% (ticks +62)
+  data-loop.0          tid=2471113   0.4% (ticks +24)
+  cpal_alsa_out        tid=2471115   0.3% (ticks +17)
+  chrome-driver        tid=2471118   0.2% (ticks +14)
+  mpris                tid=2471134   0.0% (ticks +1)
+  tvjp:gdrv0           tid=2471307   0.0% (ticks +0)
+  tvjp:disk$0          tid=2471306   0.0% (ticks +0)
+  tokio-rt-worker      tid=2471122   0.0% (ticks +0)
+  tokio-rt-worker      tid=2471121   0.0% (ticks +0)
+  tokio-rt-worker      tid=2471120   0.0% (ticks +0)
+  tokio-rt-worker      tid=2471119   0.0% (ticks +0)
+  tvjp                 tid=2471116   0.0% (ticks +0)
+  alsa-pipewire        tid=2471112   0.0% (ticks +0)
+  module-rt            tid=2471111   0.0% (ticks +0)
+  async-io             tid=2471108   0.0% (ticks +0)
+  blocking-1           tid=2471107   0.0% (ticks +0)
+  tvjp                 tid=2471106   0.0% (ticks +0)
+  tvjp:disk$0          tid=2471103   0.0% (ticks +0)
+  tvjp:gdrv0           tid=2471102   0.0% (ticks +0)
+  tvjp:disk$0          tid=2471101   0.0% (ticks +0)
+threads gone by end of window:
+  tokio-rt-worker      tid=2471135
+
+=== framelag-fx (framelag, 60s) ===
+live tvjp after:     PID     ELAPSED CMD
+   3417 /tmp/surf-measure/framelag-fx/surface-trace.csv
+   3340 /tmp/surf-measure/framelag-fx/trace.csv
+   6757 total
+passthrough trace statistics (microseconds unless noted)
+frames total=3339 presented=3019 discarded=228 no-feedback=0 failed=0 timed-out=0 dropped=92 pending=0
+presentation clock id: 1 (1 = CLOCK_MONOTONIC)
+AB descriptor->import request: n=3247 avg=8039.1 median=7799.0 p90=14723.0 p95=15851.0 p99=16671.0 min=22 max=19129
+BC host buffer creation wait: n=3247 avg=327.1 median=209.0 p90=668.0 p95=958.0 p99=1360.0 min=39 max=2918
+CD created->GUI pickup: n=3247 avg=11416.8 median=16017.0 p90=16542.0 p95=16688.0 p99=17424.0 min=0 max=35289
+DE pickup->commit: n=3247 avg=19.8 median=15.0 p90=38.0 p95=43.0 p99=76.0 min=7 max=142
+EF commit->presented: n=3019 avg=49075.7 median=49411.0 p90=49683.0 p95=49727.0 p99=49768.0 min=37020 max=66312
+AF descriptor->presented (total): n=3019 avg=68457.7 median=69557.0 p90=79500.0 p95=80881.0 p99=82260.0 min=42049 max=91818
+frame interval (A->A): n=3338 avg=18384.8 median=18898.0 p90=21112.0 p95=21190.0 p99=21577.0 min=4248 max=75248
+implied fps: 54.4
+feedback: n=3019 refresh_ns distinct=[16666667] flags=0x7(vsync|hw_clock|hw_completion)x3019 seq=1..3682
+[2027-01-01T07:10:58Z INFO  tvjp::surface_trace] [wl] surface trace enabled: csv=/tmp/surf-measure/home/.local/share/tvjp/surface-trace.csv (TVJP_SURFACE_TRACE)
+[2027-01-01T07:10:58Z INFO  tvjp::passthrough_trace] [wl] passthrough trace enabled: csv=/tmp/surf-measure/home/.local/share/tvjp/passthrough-trace.csv (TVJP_PASSTHROUGH_TRACE)
+[2027-01-01T07:10:58Z INFO  tvjp::app] [wl] dmabuf passthrough active (host subsurface)
+=== 2027-01-01T16:12:03+09:00 framelag-fx done ===
+live tvjp before:     PID     ELAPSED CMD
+beacon collector pid 2471848
+tvjp pid 2471851 channel vidfull secs 80
+warm-up done after 7s, surface rows: 65
+per-thread CPU over 80.2s window (CLK_TCK=100), tvjp test instance only (not Chrome)
+total tvjp process CPU: 11.5%
+  tvjp                 tid=2471851   6.9% (ticks +556)
+  wayland-embed        tid=2471887   2.2% (ticks +175)
+  smithay-clipboa      tid=2471865   0.8% (ticks +61)
+  wayland-host         tid=2471905   0.7% (ticks +53)
+  data-loop.0          tid=2471873   0.4% (ticks +31)
+  cpal_alsa_out        tid=2471885   0.3% (ticks +22)
+  chrome-driver        tid=2471888   0.2% (ticks +19)
+  mpris                tid=2471903   0.0% (ticks +2)
+  tokio-rt-worker      tid=2471891   0.0% (ticks +1)
+  tvjp:gdrv0           tid=2472091   0.0% (ticks +0)
+  tvjp:disk$0          tid=2472090   0.0% (ticks +0)
+  tokio-rt-worker      tid=2471892   0.0% (ticks +0)
+  tokio-rt-worker      tid=2471890   0.0% (ticks +0)
+  tokio-rt-worker      tid=2471889   0.0% (ticks +0)
+  tvjp                 tid=2471886   0.0% (ticks +0)
+  alsa-pipewire        tid=2471872   0.0% (ticks +0)
+  module-rt            tid=2471871   0.0% (ticks +0)
+  async-io             tid=2471868   0.0% (ticks +0)
+  blocking-1           tid=2471867   0.0% (ticks +0)
+  tvjp                 tid=2471866   0.0% (ticks +0)
+  tvjp:disk$0          tid=2471863   0.0% (ticks +0)
+  tvjp:gdrv0           tid=2471862   0.0% (ticks +0)
+  tvjp:disk$0          tid=2471861   0.0% (ticks +0)
+threads gone by end of window:
+  tokio-rt-worker      tid=2471904
+
+=== vidfull-fx (vidfull, 80s) ===
+live tvjp after:     PID     ELAPSED CMD
+  1901 /tmp/surf-measure/vidfull-fx/surface-trace.csv
+  1830 /tmp/surf-measure/vidfull-fx/trace.csv
+  1818 /tmp/surf-measure/vidfull-fx/beacon.log
+  5549 total
+passthrough trace statistics (microseconds unless noted)
+frames total=1829 presented=1822 discarded=2 no-feedback=0 failed=0 timed-out=0 dropped=5 pending=0
+presentation clock id: 1 (1 = CLOCK_MONOTONIC)
+AB descriptor->import request: n=1824 avg=8564.0 median=9005.0 p90=11215.0 p95=11614.0 p99=15591.0 min=32 max=16796
+BC host buffer creation wait: n=1824 avg=205.8 median=153.0 p90=348.0 p95=445.0 p99=948.0 min=105 max=2150
+CD created->GUI pickup: n=1824 avg=3655.9 median=27.0 p90=16305.0 p95=16489.0 p99=16830.0 min=0 max=18172
+DE pickup->commit: n=1824 avg=17.6 median=15.0 p90=30.0 p95=37.0 p99=61.0 min=10 max=125
+EF commit->presented: n=1822 avg=49370.3 median=49454.0 p90=49606.0 p95=49643.0 p99=49732.0 min=36051 max=66306
+AF descriptor->presented (total): n=1822 avg=61800.2 median=59236.0 p90=75357.0 p95=76750.0 p99=79019.0 min=47364 max=93141
+frame interval (A->A): n=1828 avg=46719.1 median=33874.0 p90=39972.0 p95=40233.0 p99=54890.0 min=4280 max=14986448
+implied fps: 21.4
+feedback: n=1822 refresh_ns distinct=[16666667] flags=0x7(vsync|hw_clock|hw_completion)x1822 seq=1..5125
+[2027-01-01T07:12:04Z INFO  tvjp::surface_trace] [wl] surface trace enabled: csv=/tmp/surf-measure/home/.local/share/tvjp/surface-trace.csv (TVJP_SURFACE_TRACE)
+[2027-01-01T07:12:04Z INFO  tvjp::passthrough_trace] [wl] passthrough trace enabled: csv=/tmp/surf-measure/home/.local/share/tvjp/passthrough-trace.csv (TVJP_PASSTHROUGH_TRACE)
+[2027-01-01T07:12:04Z INFO  tvjp::app] [wl] dmabuf passthrough active (host subsurface)
+[2027-01-01T07:12:24Z INFO  tvjp::chrome] chrome: player driver done: played=true playMethod=Some("js-play") soundOn=true sidebarClosed=false fullscreen=true fullscreenMethod=Some("already-full")
+=== 2027-01-01T16:13:32+09:00 vidfull-fx done ===
+live tvjp before:     PID     ELAPSED CMD
+beacon collector pid 2474235
+tvjp pid 2474237 channel vidframe secs 80
+warm-up done after 4s, surface rows: 65
+per-thread CPU over 80.2s window (CLK_TCK=100), tvjp test instance only (not Chrome)
+total tvjp process CPU: 11.7%
+  tvjp                 tid=2474237   7.1% (ticks +567)
+  wayland-embed        tid=2474263   2.2% (ticks +178)
+  smithay-clipboa      tid=2474251   0.8% (ticks +64)
+  wayland-host         tid=2474281   0.7% (ticks +53)
+  data-loop.0          tid=2474259   0.4% (ticks +32)
+  cpal_alsa_out        tid=2474261   0.3% (ticks +24)
+  chrome-driver        tid=2474264   0.2% (ticks +19)
+  mpris                tid=2474279   0.0% (ticks +1)
+  tvjp:gdrv0           tid=2474458   0.0% (ticks +0)
+  tvjp:disk$0          tid=2474457   0.0% (ticks +0)
+  tokio-rt-worker      tid=2474268   0.0% (ticks +0)
+  tokio-rt-worker      tid=2474267   0.0% (ticks +0)
+  tokio-rt-worker      tid=2474266   0.0% (ticks +0)
+  tokio-rt-worker      tid=2474265   0.0% (ticks +0)
+  tvjp                 tid=2474262   0.0% (ticks +0)
+  alsa-pipewire        tid=2474258   0.0% (ticks +0)
+  module-rt            tid=2474257   0.0% (ticks +0)
+  async-io             tid=2474254   0.0% (ticks +0)
+  blocking-1           tid=2474253   0.0% (ticks +0)
+  tvjp                 tid=2474252   0.0% (ticks +0)
+  tvjp:disk$0          tid=2474249   0.0% (ticks +0)
+  tvjp:gdrv0           tid=2474248   0.0% (ticks +0)
+  tvjp:disk$0          tid=2474247   0.0% (ticks +0)
+threads gone by end of window:
+  tokio-rt-worker      tid=2474280
+
+=== vidframe-fx (vidframe, 80s) ===
+live tvjp after:     PID     ELAPSED CMD
+  2051 /tmp/surf-measure/vidframe-fx/surface-trace.csv
+  1978 /tmp/surf-measure/vidframe-fx/trace.csv
+  1966 /tmp/surf-measure/vidframe-fx/beacon.log
+  5995 total
+passthrough trace statistics (microseconds unless noted)
+frames total=1977 presented=1950 discarded=11 no-feedback=0 failed=0 timed-out=0 dropped=16 pending=0
+presentation clock id: 1 (1 = CLOCK_MONOTONIC)
+AB descriptor->import request: n=1961 avg=8641.2 median=9018.0 p90=11272.0 p95=12065.0 p99=15964.0 min=33 max=22674
+BC host buffer creation wait: n=1961 avg=217.3 median=160.0 p90=359.0 p95=448.0 p99=1001.0 min=119 max=7468
+CD created->GUI pickup: n=1959 avg=4056.9 median=24.0 p90=16316.0 p95=16511.0 p99=16717.0 min=0 max=18527
+DE pickup->commit: n=1961 avg=18.0 median=15.0 p90=30.0 p95=36.0 p99=59.0 min=10 max=185
+EF commit->presented: n=1950 avg=49397.8 median=49438.0 p90=49608.0 p95=49646.0 p99=49750.0 min=37460 max=66428
+AF descriptor->presented (total): n=1950 avg=62269.1 median=59386.0 p90=75721.0 p95=77187.0 p99=80626.0 min=48921 max=93427
+frame interval (A->A): n=1976 avg=41688.6 median=33875.0 p90=39870.0 p95=40134.0 p99=41004.0 min=5900 max=14988395
+implied fps: 24.0
+feedback: n=1950 refresh_ns distinct=[16666667] flags=0x7(vsync|hw_clock|hw_completion)x1950 seq=1..4942
+[2027-01-01T07:13:33Z INFO  tvjp::surface_trace] [wl] surface trace enabled: csv=/tmp/surf-measure/home/.local/share/tvjp/surface-trace.csv (TVJP_SURFACE_TRACE)
+[2027-01-01T07:13:33Z INFO  tvjp::passthrough_trace] [wl] passthrough trace enabled: csv=/tmp/surf-measure/home/.local/share/tvjp/passthrough-trace.csv (TVJP_PASSTHROUGH_TRACE)
+[2027-01-01T07:13:33Z INFO  tvjp::app] [wl] dmabuf passthrough active (host subsurface)
+=== 2027-01-01T16:14:59+09:00 vidframe-fx done ===
+live tvjp after: 
+/tmp/surf-measure/framelag-fx:
+total 1276
+drwxrwxr-x  2 muse muse    180 Jan  1 16:12 .
+drwxrwxr-x 22 muse muse    960 Jan  1 16:13 ..
+-rw-rw-r--  1 muse muse    527 Jan  1 16:11 cpu.t0
+-rw-rw-r--  1 muse muse    509 Jan  1 16:12 cpu.t1
+-rw-rw-r--  1 muse muse   1409 Jan  1 16:12 cpu.txt
+-rw-rw-r--  1 muse muse 632434 Jan  1 16:12 surface-trace.csv
+-rw-rw-r--  1 muse muse 620997 Jan  1 16:12 trace.csv
+-rw-rw-r--  1 muse muse   1178 Jan  1 16:12 trace.stats.txt
+-rw-rw-r--  1 muse muse  29194 Jan  1 16:12 tvjp.log
+
+/tmp/surf-measure/vidframe-fx:
+total 896
+drwxrwxr-x  2 muse muse    200 Jan  1 16:14 .
+drwxrwxr-x 22 muse muse    960 Jan  1 16:13 ..
+-rw-rw-r--  1 muse muse 110134 Jan  1 16:14 beacon.log
+-rw-rw-r--  1 muse muse    528 Jan  1 16:13 cpu.t0
+-rw-rw-r--  1 muse muse    509 Jan  1 16:14 cpu.t1
+-rw-rw-r--  1 muse muse   1409 Jan  1 16:14 cpu.txt
+-rw-rw-r--  1 muse muse 379704 Jan  1 16:14 surface-trace.csv
+-rw-rw-r--  1 muse muse 374721 Jan  1 16:14 trace.csv
+-rw-rw-r--  1 muse muse   1177 Jan  1 16:14 trace.stats.txt
+-rw-rw-r--  1 muse muse  30497 Jan  1 16:14 tvjp.log
+
+/tmp/surf-measure/vidfull-fx:
+total 844
+drwxrwxr-x  2 muse muse    200 Jan  1 16:13 .
+drwxrwxr-x 22 muse muse    960 Jan  1 16:13 ..
+-rw-rw-r--  1 muse muse 102101 Jan  1 16:13 beacon.log
+-rw-rw-r--  1 muse muse    528 Jan  1 16:12 cpu.t0
+-rw-rw-r--  1 muse muse    509 Jan  1 16:13 cpu.t1
+-rw-rw-r--  1 muse muse   1409 Jan  1 16:13 cpu.txt
+-rw-rw-r--  1 muse muse 352021 Jan  1 16:13 surface-trace.csv
+-rw-rw-r--  1 muse muse 349510 Jan  1 16:13 trace.csv
+-rw-rw-r--  1 muse muse   1174 Jan  1 16:13 trace.stats.txt
+-rw-rw-r--  1 muse muse  39134 Jan  1 16:13 tvjp.log
+=== 2027-01-01T16:14:59+09:00 all done ===

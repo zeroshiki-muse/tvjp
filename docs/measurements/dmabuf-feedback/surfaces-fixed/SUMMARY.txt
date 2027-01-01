@@ -1,0 +1,137 @@
+# tvjp dmabuf-feedback fix — phase 6 (Mutter verification) + phase 7 (performance comparison)
+# Samples summary — 2027-01-01, measurement only (no code changes, no commits, no pushes).
+# Binary: ~/tvjp-surfaces/target/release/tvjp (0.7.2 / 31ce2aa, wayland=true,
+# Chrome 159.0.8154.107, chromedriver 159.0.8154.59), --diagnostics confirmed before measuring.
+# Host: real-session Mutter (GNOME Shell 50.1, Wayland), Intel Haswell iGPU, WAYLAND_DISPLAY=wayland-0.
+# Control: nested headless weston 14.0.2 (GL renderer).
+# Method: run-measure-surf-fx.sh (same as run-measure-surf.sh except
+# RUST_LOG=info,tvjp::wayland_host=debug — feedback logs only, startup-only, no per-frame
+# debug noise), isolated HOME=/tmp/surf-measure/home, CLI --channels + --web, SIGTERM end.
+# No synthetic input. Live tvjp session absent at every check (PID 1767799 already gone).
+# Pre-fix baseline: ../surfaces/ (NOT overwritten).
+#
+# FILES (canonical v2 round, 2027-01-01 16:11-16:15 JST)
+#   framelag-fx/   no-video baseline, real Mutter, 60 s
+#   vidfull-fx/    fullscreen video (1280x720 testsrc2, 30 fps), real Mutter, 80 s + beacon
+#   vidframe-fx/   windowed video (640x360 iframe), real Mutter, 80 s + beacon
+#   smoke-fx/      nested-weston regression check (framelag, ~25 s)
+#   *-r1/          first post-fix round (16:04-16:09 JST), same binary/conditions.
+#                  Surface/trace data valid and consistent with v2 (repeatability check).
+#                  BUT r1 cpu.txt is INVALID (parallel CPU sampler raced SIGTERM:
+#                  vidfull/vidframe cpu.t1 empty, framelag missing wayland-embed/host).
+#                  v2 uses an inline sampler (T1 before SIGTERM); use v2 cpu.txt only.
+#   Each run dir: trace.csv, trace.stats.txt, surface-trace.csv, beacon.log (video only),
+#   analysis.txt, cpu.txt (+ raw cpu.t0/cpu.t1), fbprobe.txt (feedback-log excerpt).
+#   tvjp.log is EXCLUDED (contains build-machine paths); fbprobe.txt carries the needed lines.
+#   run-all-fx.log / run-all-fx-r1.log / smoke-fx.log: driver logs.
+#   Personal-info grep (home paths, IPv6, user@host): 0 matches in the run data files.
+#
+# PHASE 6 — verification items (format-table read vs buffer import are distinct)
+#   1. fd offset 2560でも160エントリ読める: CONFIRMED, all 3 Mutter v2 runs (fbprobe.txt):
+#      "format_table read size=2560 offset_before=2560 bytes_read=2560 err=false",
+#      "format_table size=2560 parsed=160 pairs".
+#   2. trancheから構築されたsupportedが空でない: CONFIRMED, 160 pairs:
+#      "tranche_formats 160 indices", "resolved 160 pairs via main-device-tranche
+#      (1 tranches, 0 invalid indices skipped)".
+#   3. 動画descriptorのformat/modifierがsupportedに含まれる: CONFIRMED:
+#      "dmabuf create_immed 960x542 format=0x34325241 modifier=0x100000000000001"
+#      (3 buffers/run; pair is in the fixture-verified supported set),
+#      toplevel route=passthrough 100%, present() rejects nothing (failed=0).
+#   4. HostPassthrough active: CONFIRMED: "dmabuf passthrough active (host subsurface)".
+#   5. Hostへのbuffer create成功 + Createdイベント: CONFIRMED:
+#      BC (host buffer creation wait) avg 206-327us, C events n=3247/1824/1961, failed=0.
+#   6. Failed頻発しない: CONFIRMED: failed=0 in all 4 runs (v2 x3 + smoke-fx).
+#   7. Chrome動画がpassthrough経路に入る: CONFIRMED: toplevel (video surface) 100%
+#      passthrough — framelag 3339/3339, vidfull 1829/1829, vidframe 1977/1977
+#      (4 no-buffer commits each excluded). rVFC: vidfull 1814/1818 beacons ->
+#      toplevel/passthrough, vidframe 1956/1966, miss 0.
+#   8. RGBA readbackが動画フレームで実行されなくなる: CONFIRMED: toplevel route=rgba
+#      0件 in all runs. Remaining rgba is ONLY the 494x59 startup-transient
+#      subsurface (54-60 commits/run, first ~4.5 s; same element as pre-fix, and it
+#      was rgba on weston too pre-fix — not video).
+#   9. buffer create失敗時の原因分析: NOT APPLICABLE (failed=0, no failures).
+#
+# PHASE 7 — before/after comparison (same videos; pre-fix = ../surfaces/)
+#   toplevel passthrough rate:   0%            -> 100% (3339/3339, 1829/1829, 1977/1977)
+#   toplevel RGBA rate:         100%           -> 0%
+#   toplevel read_buffer time:  avg 2355us (framelag) / 2771us (vidfull) / 2741us (vidframe)
+#                               -> no read at all (passthrough desc avg 2.1-2.4us,
+#                                  commit total avg 16-18us)
+#   glReadPixels executions (= toplevel rgba commits): 3453 / 1675 / 1809 -> 0 / 0 / 0
+#   video frame rate while playing: 26.9/s -> 29.2/s (both video runs; source is 30 fps)
+#   GUI CPU (main "tvjp" thread):  NOT MEASURED pre-fix -> 8.0% / 6.9% / 7.1%
+#   Embedded Server CPU ("wayland-embed"): NOT MEASURED -> 2.3% / 2.2% / 2.2%
+#   wayland-host thread: NOT MEASURED -> 1.0% / 0.7% / 0.7%
+#   total tvjp process CPU: NOT MEASURED -> 13.3% / 11.5% / 11.7%
+#     (order: framelag / vidfull / vidframe; tvjp process only, not Chrome)
+#   EF commit->presented:   n/a pre-fix -> avg 49.1ms (framelag) / 49.4ms / 49.4ms,
+#     median ~49.4ms, p95 ~49.6-49.7ms (Mutter 3-frame pipeline)
+#   AF descriptor->presented: n/a pre-fix on Mutter (passthrough inactive) ->
+#     framelag avg 68.5ms (med 69.6, p95 80.9), vidfull avg 61.8ms (med 59.2, p95 76.8),
+#     vidframe avg 62.3ms (med 59.4, p95 77.2)
+#   discarded: n/a pre-fix -> framelag 228/3339 (6.8%), vidfull 2/1829 (0.1%),
+#     vidframe 11/1977 (0.6%)
+#   CONCLUSION on the ~2.7ms/frame readback: ELIMINATED for video frames
+#   (toplevel rgba 0). But this is NOT a 2.7ms reduction in total latency:
+#   AF has no pre-fix Mutter baseline, and AF is dominated by EF ~49.4ms
+#   (Mutter commit->present pipeline) + AB ~8.6ms; the 2.7ms saving is ~4% of AF
+#   and is not identifiable as an AF reduction. Do not equate the two.
+#   AF pre/post comparison is DIRECTLY IMPOSSIBLE on Mutter (no pre-fix AF samples
+#   exist because passthrough was inactive). Weston AF (~50.6ms) is a reference only.
+#   CPU pre/post comparison is likewise IMPOSSIBLE (no pre-fix Mutter CPU baseline).
+#
+# CD (Created -> GUI pickup) distribution — observation only, NO fix (wakeup experiments prohibited)
+#   Presented frames, CD histogram:
+#     framelag-fx:  <1ms 31.9%, 1-8ms 0.0%, 8-15ms 0.7%, 15-17ms 65.5%, >17ms 2.0%
+#                    median 16017us, p90 16542us, p95 16688us
+#     vidfull-fx:   <1ms 77.7%, 1-8ms 0.1%, 8-15ms 0.1%, 15-17ms 21.4%, >17ms 0.9%
+#                    median 27us, p90 16305us, p95 16489us
+#     vidframe-fx:  <1ms 75.5%, 1-8ms 0.0%, 8-15ms 0.2%, 15-17ms 23.8%, >17ms 0.5%
+#                    median 24us, p90 16316us, p95 16511us
+#     smoke-fx (weston): <1ms 98.9%, >17ms 1.1% (median 89us, p90 23708us)
+#     fx-mutter (fixture run): <1ms 18.8%, 15-17ms 77.8%, >17ms 2.6%
+#   CD is strongly bimodal on Mutter: either picked up in the same GUI cycle (<1ms)
+#   or one GUI period later (~15-17ms); almost nothing in between. The ~16ms bucket
+#   holds 65.5% of framelag frames but only ~22% of video-run frames. Mechanism not
+#   investigated; no change made.
+#
+# WESTON CONTROL (smoke-fx)
+#   Passthrough works as before: toplevel 1392/1392 passthrough, 0 rgba;
+#   AF avg 50.6ms (med 50.3ms, p95 60.6ms), EF avg 40.9ms, CD med 89us.
+#   Matches pre-fix weston behavior (AF ~50ms). No regression.
+#
+# KEY NUMBERS (v2, per run)
+#   framelag-fx: frames total 3339, presented 3019, discarded 228, failed 0, dropped 92
+#     AB avg 8039 med 7799 | BC avg 327 med 209 | CD avg 11417 med 16017
+#     DE avg 19.8 med 15 | EF avg 49076 med 49411 | AF avg 68458 med 69557 p95 80881
+#     frame interval avg 18.38ms, implied fps 54.4
+#   vidfull-fx: frames total 1829, presented 1822, discarded 2, failed 0, dropped 5
+#     AB avg 8564 med 9005 | BC avg 206 med 153 | CD avg 3656 med 27
+#     DE avg 17.6 med 15 | EF avg 49370 med 49454 | AF avg 61800 med 59236 p95 76750
+#     frame interval med 33.87ms, implied fps 21.4 (incl. pauses); beacons 1818
+#   vidframe-fx: frames total 1977, presented 1950, discarded 11, failed 0, dropped 16
+#     AB avg 8641 med 9018 | BC avg 217 med 160 | CD avg 4057 med 24
+#     DE avg 18.0 med 15 | EF avg 49398 med 49438 | AF avg 62269 med 59386 p95 77187
+#     frame interval med 33.88ms, implied fps 24.0 (incl. pauses); beacons 1966
+#   smoke-fx: frames total 1392, presented 906, discarded 99, failed 0, dropped 387
+#     AB avg 9498 med 9311 | BC avg 251 med 125 | CD avg 2753 med 89
+#     DE avg 20.7 med 13 | EF avg 40859 med 40958 | AF avg 50609 med 50276 p95 60616
+#     frame interval avg 18.63ms, implied fps 53.7; presentation clock id 4
+#     (MONOTONIC_RAW; Mutter runs use clock id 1, CLOCK_MONOTONIC)
+#
+# UNVERIFIED / NOT MEASURED
+# - Pre-fix Mutter CPU (GUI / Embedded Server) — never measured; CPU pre/post
+#   comparison is impossible. Post-fix numbers + weston ~11% reference only.
+# - Pre-fix Mutter AF — no baseline (passthrough inactive); AF pre/post comparison
+#   directly impossible.
+# - CD bimodality mechanism (why video runs pick up Created faster than framelag).
+# - 494x59 subsurface's exact Chrome UI identity (unchanged; not video).
+# - Real-desktop confirmation by Kimura; long sessions; CEF runtime.
+#
+# OPERATIONAL NOTES
+# - Egress proxy flapped intermittently ~15:28-16:38 JST (CONNECT closed). scp failed
+#   ~130x in a row; ssh channel transfers worked. Measurements ran detached on
+#   the test host and were unaffected. Tarball moved via ssh+cat (md5 verified).
+# - No residual test processes after the runs (no tvjp; no test-HOME chrome/
+#   chromedriver; pre-existing orphan chromedrivers 1700367 etc. untouched).
+# - ~/tvjp untouched; no code changes, no commits, no pushes in this task.

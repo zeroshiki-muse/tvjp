@@ -1,0 +1,9 @@
+[2027-01-01T07:17:08Z INFO  tvjp::surface_trace] [wl] surface trace enabled: csv=/tmp/surf-measure/home-smoke-fx/.local/share/tvjp/surface-trace.csv (TVJP_SURFACE_TRACE)
+[2027-01-01T07:17:08Z INFO  tvjp::passthrough_trace] [wl] passthrough trace enabled: csv=/tmp/surf-measure/home-smoke-fx/.local/share/tvjp/passthrough-trace.csv (TVJP_PASSTHROUGH_TRACE)
+[2027-01-01T07:17:08Z INFO  tvjp::app] [wl] dmabuf passthrough active (host subsurface)
+[2027-01-01T07:17:12Z INFO  tvjp::wayland_embed] [wl] dmabuf create_immed 494x59 format=0x34325241 modifier=0x100000000000001
+[2027-01-01T07:17:12Z INFO  tvjp::wayland_embed] [wl] dmabuf create_immed 494x59 format=0x34325241 modifier=0x100000000000001
+[2027-01-01T07:17:12Z INFO  tvjp::wayland_embed] [wl] dmabuf create_immed 960x542 format=0x34325241 modifier=0x100000000000001
+[2027-01-01T07:17:12Z INFO  tvjp::wayland_embed] [wl] dmabuf create_immed 960x542 format=0x34325241 modifier=0x100000000000001
+[2027-01-01T07:17:12Z INFO  tvjp::wayland_embed] [wl] dmabuf create_immed 494x59 format=0x34325241 modifier=0x100000000000001
+[2027-01-01T07:17:12Z INFO  tvjp::wayland_embed] [wl] dmabuf create_immed 960x542 format=0x34325241 modifier=0x100000000000001

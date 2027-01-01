@@ -1,0 +1,13 @@
+passthrough trace statistics (microseconds unless noted)
+frames total=1420 presented=912 discarded=108 no-feedback=0 failed=0 timed-out=0 dropped=400 pending=0
+presentation clock id: 4 (1 = CLOCK_MONOTONIC)
+AB descriptor->import request: n=1020 avg=9624.2 median=9636.0 p90=17502.0 p95=18965.0 p99=21108.0 min=32 max=23350
+BC host buffer creation wait: n=1020 avg=256.7 median=122.0 p90=487.0 p95=861.0 p99=1384.0 min=27 max=2319
+CD created->GUI pickup: n=1020 avg=2757.1 median=90.0 p90=23440.0 p95=24435.0 p99=24968.0 min=11 max=25536
+DE pickup->commit: n=1020 avg=20.4 median=13.0 p90=38.0 p95=41.0 p99=70.0 min=6 max=182
+EF commit->presented: n=912 avg=40888.2 median=40987.0 p90=41320.0 p95=41415.0 p99=41528.0 min=39704 max=41666
+AF descriptor->presented (total): n=912 avg=50324.6 median=50416.0 p90=57773.0 p95=59901.0 p99=62374.0 min=41014 max=84862
+frame interval (A->A): n=1419 avg=18583.3 median=18970.0 p90=21222.0 p95=21329.0 p99=23305.0 min=6340 max=91022
+implied fps: 53.8
+feedback: n=912 refresh_ns distinct=[16666666] flags=0x0(none)x912 seq=0..0
+D-C vs frame interval: D-C avg=2757.1 p95=24435.0, frame interval avg=18583.3

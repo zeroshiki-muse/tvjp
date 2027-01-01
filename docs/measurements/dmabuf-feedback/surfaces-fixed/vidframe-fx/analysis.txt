@@ -1,0 +1,27 @@
+== /tmp/surf-measure/vidframe-fx: 2050 surface rows ==
+-- surface inventory --
+  surface ObjectId(wl_surface@18[0], 19): role=other parent=- span=82.8s events={'create': 1, 'destroy': 1}
+  surface ObjectId(wl_surface@12[1], 12): role=other parent=- span=82.8s events={'create': 1, 'destroy': 1}
+  surface ObjectId(wl_surface@14[1], 14): role=other parent=- span=82.8s events={'create': 1, 'destroy': 1}
+  surface ObjectId(wl_surface@19[0], 22): role=toplevel parent=- span=82.6s events={'create': 1, 'role': 1, 'commit': 1981, 'destroy': 1}
+  surface ObjectId(wl_surface@7[0], 28): role=subsurface parent=ObjectId(wl_surface@19[0], 22) span=82.6s events={'create': 1, 'role': 1, 'commit': 57, 'destroy': 1}
+-- commits: 2038 --
+  surface ObjectId(wl_surface@19[0], 22) role=toplevel: routes={'no-buffer': 4, 'passthrough': 1977} buftypes={'none': 4, 'dmabuf': 1977} sizes={'960x542': 1977} offs={'(0,0)': 1981}
+    interval ms: n=1979 avg=34.1 med=33.877 p95=40.135 max=78.697
+    passthrough desc_us: n=1977 avg=2.4 med=2 p95=4 max=54
+    passthrough total_us: n=1977 avg=16.7 med=15 p95=28 max=321
+  surface ObjectId(wl_surface@7[0], 28) role=subsurface: routes={'rgba': 56, 'no-buffer': 1} buftypes={'dmabuf': 56, 'none': 1} sizes={'494x59': 56} offs={'(233,45)': 57}
+    interval ms: n=56 avg=80.3 med=16.892 p95=27.833 max=3602.46
+    rgba read_us: n=56 avg=1913.7 med=1167 p95=4327 max=28351
+    rgba materialize_us: n=56 avg=1276.8 med=1023 p95=4319 max=6441
+    rgba blit_us: n=56 avg=182.3 med=160 p95=356 max=865
+    rgba total_us: n=56 avg=3390.2 med=2407 p95=7505 max=31289
+-- beacons: 1966 --
+   beacon gaps >2s (pauses): [(1798787664.7, 1798787679.8, 15.0)]
+   beacon rate overall: 23.9/s
+   nearest-commit tally (beacon -> surface/role/route/size), miss=0:
+     ('ObjectId(wl_surface@19[0], 22)', 'toplevel', 'passthrough', '960x542'): 1956
+     ('ObjectId(wl_surface@7[0], 28)', 'subsurface', 'rgba', '494x59'): 10
+   window playing 50s: {'ObjectId(wl_surface@19[0], 22)/passthrough': '29.2/s', 'ObjectId(wl_surface@7[0], 28)/no-buffer': '0.0/s', 'ObjectId(wl_surface@7[0], 28)/rgba': '0.9/s'}
+   window paused 15s: {'ObjectId(wl_surface@19[0], 22)/passthrough': '0.3/s'}
+   window playing 17s: {'ObjectId(wl_surface@19[0], 22)/passthrough': '29.3/s'}

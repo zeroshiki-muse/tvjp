@@ -1,0 +1,11 @@
+[2027-01-01T02:31:29Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: format_table read size=2560 offset_before=2560 bytes_read=0 err=false
+[2027-01-01T02:31:29Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: format_table size=2560 parsed=0 pairs
+[2027-01-01T02:31:29Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: main_device len=8
+[2027-01-01T02:31:29Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: tranche_target_device len=8
+[2027-01-01T02:31:29Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: tranche_flags Value(TrancheFlags(0x0))
+[2027-01-01T02:31:29Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: tranche_formats 320 indices
+[2027-01-01T02:31:29Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: tranche_done
+[2027-01-01T02:31:29Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: done
+[2027-01-01T02:31:29Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback result: done=true supported=0 pairs
+[2027-01-01T02:31:29Z INFO  tvjp::app] [wl] dmabuf passthrough unavailable: host advertises no dmabuf formats (texture path)
+[2027-01-01T02:31:29Z DEBUG tvjp::wayland_embed] [wl] dmabuf feedback sent (6 formats)

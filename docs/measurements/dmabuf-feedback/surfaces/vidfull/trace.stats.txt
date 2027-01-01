@@ -1,0 +1,10 @@
+passthrough trace statistics (microseconds unless noted)
+frames total=0 presented=0 discarded=0 no-feedback=0 failed=0 timed-out=0 dropped=0 pending=0
+presentation clock id: 1 (1 = CLOCK_MONOTONIC)
+AB descriptor->import request: n=0
+BC host buffer creation wait: n=0
+CD created->GUI pickup: n=0
+DE pickup->commit: n=0
+EF commit->presented: n=0
+AF descriptor->presented (total): n=0
+frame interval (A->A): n=0

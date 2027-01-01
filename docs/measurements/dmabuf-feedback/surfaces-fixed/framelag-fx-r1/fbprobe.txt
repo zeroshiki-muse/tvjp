@@ -1,0 +1,20 @@
+[2027-01-01T07:04:28Z INFO  tvjp::surface_trace] [wl] surface trace enabled: csv=/tmp/surf-measure/home/.local/share/tvjp/surface-trace.csv (TVJP_SURFACE_TRACE)
+[2027-01-01T07:04:28Z INFO  tvjp::passthrough_trace] [wl] passthrough trace enabled: csv=/tmp/surf-measure/home/.local/share/tvjp/passthrough-trace.csv (TVJP_PASSTHROUGH_TRACE)
+[2027-01-01T07:04:28Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: format_table read size=2560 offset_before=2560 bytes_read=2560 err=false
+[2027-01-01T07:04:28Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: format_table size=2560 parsed=160 pairs
+[2027-01-01T07:04:28Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: main_device len=8
+[2027-01-01T07:04:28Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: tranche_target_device len=8
+[2027-01-01T07:04:28Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: tranche_flags 0x0
+[2027-01-01T07:04:28Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: tranche_formats 160 indices
+[2027-01-01T07:04:28Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: tranche_done
+[2027-01-01T07:04:28Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: done
+[2027-01-01T07:04:28Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: resolved 160 pairs via main-device-tranche (1 tranches, 0 invalid indices skipped)
+[2027-01-01T07:04:28Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback: tranche target=80:e2:00:00:00:00:00:00 flags=0x0 indices=160 resolved=160 distinct=160 invalid=0
+[2027-01-01T07:04:28Z DEBUG tvjp::wayland_host] [wl] host dmabuf feedback result: done=true supported=160 pairs
+[2027-01-01T07:04:28Z INFO  tvjp::app] [wl] dmabuf passthrough active (host subsurface)
+[2027-01-01T07:04:40Z INFO  tvjp::wayland_embed] [wl] dmabuf create_immed 960x542 format=0x34325241 modifier=0x100000000000001
+[2027-01-01T07:04:40Z INFO  tvjp::wayland_embed] [wl] dmabuf create_immed 494x59 format=0x34325241 modifier=0x100000000000001
+[2027-01-01T07:04:40Z INFO  tvjp::wayland_embed] [wl] dmabuf create_immed 494x59 format=0x34325241 modifier=0x100000000000001
+[2027-01-01T07:04:40Z INFO  tvjp::wayland_embed] [wl] dmabuf create_immed 960x542 format=0x34325241 modifier=0x100000000000001
+[2027-01-01T07:04:40Z INFO  tvjp::wayland_embed] [wl] dmabuf create_immed 960x542 format=0x34325241 modifier=0x100000000000001
+[2027-01-01T07:04:40Z INFO  tvjp::wayland_embed] [wl] dmabuf create_immed 494x59 format=0x34325241 modifier=0x100000000000001

@@ -1,0 +1,21 @@
+tvjp pid 2476954
+warm-up done after 6s
+=== smoke-fx results ===
+  1463 /tmp/surf-measure/smoke-fx/surface-trace.csv
+  1393 /tmp/surf-measure/smoke-fx/trace.csv
+  2856 total
+unix_us,mono_us,kind,surface_id,parent_id,role,off_x,off_y,buffer_id,buffer_type,width,height,format,modifier,route,read_us,materialize_us,blit_us,desc_us,total_us,serial,note
+1798787829075135,528629,create,"ObjectId(wl_surface@18[0], 19)",,other,0,0,,,0,0,,,,0,0,0,0,0,0,
+1798787832220144,3673638,create,"ObjectId(wl_surface@12[1], 12)",,other,0,0,,,0,0,,,,0,0,0,0,0,0,
+---
+[2027-01-01T07:17:08Z INFO  tvjp::surface_trace] [wl] surface trace enabled: csv=/tmp/surf-measure/home-smoke-fx/.local/share/tvjp/surface-trace.csv (TVJP_SURFACE_TRACE)
+[2027-01-01T07:17:08Z INFO  tvjp::passthrough_trace] [wl] passthrough trace enabled: csv=/tmp/surf-measure/home-smoke-fx/.local/share/tvjp/passthrough-trace.csv (TVJP_PASSTHROUGH_TRACE)
+[2027-01-01T07:17:08Z INFO  tvjp::app] [wl] dmabuf passthrough active (host subsurface)
+passthrough trace statistics (microseconds unless noted)
+frames total=1392 presented=906 discarded=99 no-feedback=0 failed=0 timed-out=0 dropped=387 pending=0
+presentation clock id: 4 (1 = CLOCK_MONOTONIC)
+AB descriptor->import request: n=1005 avg=9497.7 median=9311.0 p90=17605.0 p95=19143.0 p99=20764.0 min=24 max=22709
+BC host buffer creation wait: n=1005 avg=251.1 median=125.0 p90=482.0 p95=817.0 p99=1203.0 min=56 max=2730
+CD created->GUI pickup: n=1005 avg=2752.9 median=89.0 p90=23708.0 p95=24462.0 p99=25071.0 min=6 max=25423
+DE pickup->commit: n=1005 avg=20.7 median=13.0 p90=39.0 p95=44.0 p99=77.0 min=7 max=114
+EF commit->presented: n=906 avg=40858.8 median=40958.0 p90=41247.0 p95=41389.0 p99=41568.0 min=39548 max=41841
