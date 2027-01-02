@@ -1416,6 +1416,16 @@ impl HostPassthrough {
         self.inner.lock().unwrap().supported.clone()
     }
 
+    /// Main device (dev_t bytes) the host compositor announced
+    /// in its dmabuf feedback (`None` until the feedback
+    /// roundtrip completed, or when the host sent none). The
+    /// embedded server advertises this device — not its own
+    /// first render node — to Chrome, so Chrome allocates
+    /// buffers on the device the host can import from.
+    pub fn main_device(&self) -> Option<Vec<u8>> {
+        self.inner.lock().unwrap().feedback.main_device.clone()
+    }
+
     /// Whether a video buffer is currently attached.
     pub fn is_visible(&self) -> bool {
         self.inner.lock().unwrap().visible

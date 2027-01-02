@@ -268,6 +268,16 @@ struct Shared {
     /// host set afterwards. Written by the GUI thread, read by
     /// the server thread.
     host_dmabuf_formats: Option<HashSet<(u32, u64)>>,
+    /// Main device (dev_t bytes) the host compositor announced
+    /// in its dmabuf feedback, if any (see
+    /// `HostPassthrough::main_device`). Sent to Chrome as the
+    /// feedback main device / tranche target instead of
+    /// `drm_render_device()`: on a multi-GPU host the host's
+    /// main device (e.g. the NVIDIA render node) differs from
+    /// this process's first render node, and buffers Chrome
+    /// allocates on the wrong device fail import on both the
+    /// host present path and this EGL's readback path.
+    host_dmabuf_device: Option<Vec<u8>>,
     target_size: (u32, u32),
     /// Size last sent to Chrome in an xdg configure.
     configured: (u32, u32),
@@ -484,6 +494,15 @@ impl EmbeddedServer {
     /// this is called it advertises LINEAR + INVALID only.
     pub fn set_host_dmabuf_formats(&self, formats: HashSet<(u32, u64)>) {
         self.shared.lock().unwrap().host_dmabuf_formats = Some(formats);
+    }
+
+    /// Hand the host compositor's dmabuf main device to the
+    /// server (from `HostPassthrough::main_device`, after its
+    /// feedback roundtrip). The server re-advertises it to
+    /// Chrome on its live feedback objects; until this is
+    /// called it uses `drm_render_device()`.
+    pub fn set_host_dmabuf_device(&self, device: Vec<u8>) {
+        self.shared.lock().unwrap().host_dmabuf_device = Some(device);
     }
 
     /// Attach (or detach, with `None`) the passthrough latency
@@ -1045,6 +1064,24 @@ const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 /// Order is deterministic (per format: LINEAR, tiled modifiers
 /// ascending, INVALID) so the format table is stable across
 /// re-sends.
+/// Which device to name as the dmabuf feedback main device:
+/// the host compositor's main device when known, else the
+/// cached/fallback device (this process's first render node).
+/// A host device that differs from the fallback is what makes
+/// Chrome allocate where the host can import on multi-GPU
+/// hosts; on a single-GPU host both are the same node.
+fn resolve_dmabuf_device(host: Option<&Vec<u8>>, fallback: &Option<Vec<u8>>) -> Option<Vec<u8>> {
+    host.cloned().or_else(|| fallback.clone())
+}
+
+/// Lowercase hex of raw dev_t bytes (`81e2…`), for the log:
+/// it names the exact DRM node a feedback main device points
+/// at (`80e2…` = renderD128, `81e2…` = renderD129 at DRM
+/// major 226).
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn advertise_dmabuf_formats(
     host: Option<&HashSet<(u32, u64)>>,
     egl: Option<&HashSet<(u32, u64)>>,
@@ -1157,6 +1194,21 @@ fn query_egl_dmabuf_modifiers() -> Option<HashSet<(u32, u64)>> {
         }
         if unsafe { initialize(display, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
             return None;
+        }
+        // Log which driver backs this display: on a multi-GPU
+        // host the surfaceless display may be the NVIDIA EGL
+        // (NVIDIA modifiers) rather than Mesa/Intel, which
+        // decides which device's buffers this EGL can import.
+        let query_string: Option<unsafe extern "C" fn(EglDisplay, i32) -> *const std::ffi::c_char> =
+            unsafe { proc(get_proc_address, b"eglQueryString") };
+        if let Some(query_string) = query_string {
+            let vendor = unsafe { query_string(display, EGL_VENDOR) };
+            if !vendor.is_null() {
+                log::debug!(
+                    "[wl] dmabuf: EGL vendor: {}",
+                    unsafe { std::ffi::CStr::from_ptr(vendor) }.to_string_lossy()
+                );
+            }
         }
         // EGL_EXT_image_dma_buf_import_modifiers.
         let query_formats: unsafe extern "C" fn(EglDisplay, i32, *mut i32, *mut i32) -> i32 =
@@ -1276,8 +1328,17 @@ const EGL_PLATFORM_SURFACELESS_MESA: u32 = 0x31DD;
 const EGL_NONE: i32 = 0x3038;
 const EGL_WIDTH: i32 = 0x3057;
 const EGL_HEIGHT: i32 = 0x3056;
+const EGL_VENDOR: i32 = 0x3053;
 const EGL_RENDERABLE_TYPE: i32 = 0x3040;
 const EGL_OPENGL_ES2_BIT: i32 = 0x0004;
+const EGL_OPENGL_ES3_BIT: i32 = 0x0040;
+
+/// ES context versions the dmabuf reader tries, in
+/// preference order: ES 3 first (XRGB8888's RGB8 is
+/// color-renderable there, so the readback FBO is complete
+/// even on a strict ES 2 implementation), ES 2 as the
+/// fallback for displays with no ES 3 config.
+const EGL_CONTEXT_CANDIDATES: [(i32, i32); 2] = [(EGL_OPENGL_ES3_BIT, 3), (EGL_OPENGL_ES2_BIT, 2)];
 const EGL_SURFACE_TYPE: i32 = 0x3033;
 const EGL_PBUFFER_BIT: i32 = 0x0001;
 const EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098;
@@ -1451,24 +1512,49 @@ impl DmabufReader {
             if initialize(display, std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
                 return Err(format!("eglInitialize failed: {:#x}", get_error()));
             }
-            let config_attrs = [
-                EGL_SURFACE_TYPE,
-                EGL_PBUFFER_BIT,
-                EGL_RENDERABLE_TYPE,
-                EGL_OPENGL_ES2_BIT,
-                EGL_NONE,
-            ];
-            let mut config: *mut std::ffi::c_void = std::ptr::null_mut();
-            let mut n_config = 0;
-            if choose_config(display, config_attrs.as_ptr(), &mut config, 1, &mut n_config) == 0
-                || n_config == 0
-            {
-                return Err(format!("eglChooseConfig failed: {:#x}", get_error()));
+            // Prefer an ES 3 context (see
+            // EGL_CONTEXT_CANDIDATES): on a strict ES 2
+            // implementation the XRGB8888 texture is not
+            // color-renderable, so the readback FBO comes out
+            // incomplete (0x8cd6) for a buffer Mesa accepts.
+            // A display with no ES 3 config falls back to ES 2.
+            let mut context = EGL_NO_CONTEXT;
+            let mut es_version = 0;
+            for (renderable_bit, version) in EGL_CONTEXT_CANDIDATES {
+                let config_attrs = [
+                    EGL_SURFACE_TYPE,
+                    EGL_PBUFFER_BIT,
+                    EGL_RENDERABLE_TYPE,
+                    renderable_bit,
+                    EGL_NONE,
+                ];
+                let mut config: *mut std::ffi::c_void = std::ptr::null_mut();
+                let mut n_config = 0;
+                if choose_config(
+                    display,
+                    config_attrs.as_ptr(),
+                    &mut config,
+                    1,
+                    &mut n_config,
+                ) == 0
+                    || n_config == 0
+                {
+                    continue;
+                }
+                let ctx_attrs = [EGL_CONTEXT_CLIENT_VERSION, version, EGL_NONE];
+                let ctx = create_context(display, config, EGL_NO_CONTEXT, ctx_attrs.as_ptr());
+                if ctx.is_null() {
+                    continue;
+                }
+                context = ctx;
+                es_version = version;
+                break;
             }
-            let ctx_attrs = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
-            let context = create_context(display, config, EGL_NO_CONTEXT, ctx_attrs.as_ptr());
             if context.is_null() {
-                return Err(format!("eglCreateContext failed: {:#x}", get_error()));
+                return Err(format!(
+                    "eglCreateContext failed (ES3/ES2): {:#x}",
+                    get_error()
+                ));
             }
             if make_current(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context) == 0 {
                 return Err(format!("eglMakeCurrent failed: {:#x}", get_error()));
@@ -1525,7 +1611,7 @@ impl DmabufReader {
             gl_gen_textures(1, &mut texture);
             let mut fbo = 0u32;
             gl_gen_framebuffers(1, &mut fbo);
-            log::info!("[wl] dmabuf: surfaceless EGL context ready");
+            log::info!("[wl] dmabuf: surfaceless EGL context ready (GLES {es_version})");
             Ok(Self {
                 _egl: egl_lib,
                 _gles: gles_lib,
@@ -1640,6 +1726,20 @@ impl DmabufReader {
     ) -> Option<Vec<u8>> {
         (self.gl_bind_texture)(GL_TEXTURE_2D, self.texture);
         (self.gl_egl_image_target_texture_2d)(GL_TEXTURE_2D, image);
+        // Pin a texturing failure to this call: the EGL import
+        // can succeed while texturing the image fails
+        // (GL_INVALID_OPERATION, e.g. a dmabuf from a foreign
+        // device the driver cannot sample), which otherwise
+        // only surfaces as an incomplete FBO below.
+        let err = (self.gl_get_error)();
+        if err != 0 {
+            self.last_error = format!("dmabuf read: EGLImageTargetTexture2D gl_err={err:#x}");
+            if !self.warned {
+                self.warned = true;
+                log::warn!("[wl] dmabuf: {}", self.last_error);
+            }
+            return None;
+        }
         // A texture with the default min filter
         // (NEAREST_MIPMAP_LINEAR) and no mipmaps is incomplete,
         // which makes the FBO incomplete: use plain LINEAR.
@@ -2899,8 +2999,19 @@ impl CompositorState {
             return;
         }
         let current = self.advertised_dmabuf_formats();
-        if current == self.advertised_dmabuf {
+        // The host's main device wins over this process's first
+        // render node once it is known (multi-GPU: Chrome must
+        // allocate where the host can import, not where this
+        // process's EGL happens to run). A device change alone
+        // re-sends feedback even when the format set is unchanged.
+        let host_device = self.shared.lock().unwrap().host_dmabuf_device.clone();
+        let device = resolve_dmabuf_device(host_device.as_ref(), &self.dmabuf_device);
+        let device_changed = device != self.dmabuf_device;
+        if current == self.advertised_dmabuf && !device_changed {
             return;
+        }
+        if device_changed {
+            self.dmabuf_device = device;
         }
         log::info!(
             "[wl] dmabuf feedback updated (host feedback arrived): {}",
@@ -2916,15 +3027,30 @@ impl CompositorState {
     /// Send one full dmabuf feedback sequence (format table,
     /// main device, one tranche, done) on a feedback object
     /// Chrome requested. The tranche advertises `formats` on
-    /// the DRM render node the EGL import runs on. With no DRM
-    /// node (no /dev/dri), no feedback is sent: Chrome then has
-    /// nothing to allocate from and falls back to wl_shm.
+    /// the host compositor's main device when known (handed over
+    /// via `set_host_dmabuf_device`, resolved at send time and
+    /// re-sent by `maybe_refresh_dmabuf_feedback` when it
+    /// changes), else on the DRM render
+    /// node the EGL import runs on. With no DRM node (no
+    /// /dev/dri), no feedback is sent: Chrome then has nothing
+    /// to allocate from and falls back to wl_shm.
     fn send_dmabuf_feedback(&mut self, fb: &ZwpLinuxDmabufFeedbackV1, formats: &[(u32, u64)]) {
         use std::os::unix::io::AsFd;
-        if self.dmabuf_device.is_none() {
-            self.dmabuf_device = drm_render_device();
+        // Resolve the device at send time, not only in
+        // maybe_refresh_dmabuf_feedback: the first feedback
+        // Chrome requests can arrive before the server loop's
+        // refresh runs, and that first feedback's main device
+        // decides where Chrome allocates its first buffers.
+        // The host device wins when known (see
+        // resolve_dmabuf_device); otherwise this process's
+        // first render node stands.
+        let host_device = self.shared.lock().unwrap().host_dmabuf_device.clone();
+        let device = resolve_dmabuf_device(host_device.as_ref(), &self.dmabuf_device)
+            .or_else(drm_render_device);
+        if device != self.dmabuf_device {
+            self.dmabuf_device = device.clone();
         }
-        let Some(device) = self.dmabuf_device.clone() else {
+        let Some(device) = device else {
             log::debug!("[wl] dmabuf feedback: no DRM render node, skipping");
             return;
         };
@@ -2932,6 +3058,8 @@ impl CompositorState {
         let Some(table_fd) = memfd_bytes("tvjp-dmabuf-formats", &table) else {
             return;
         };
+        // Hex before the moves below consume `device`.
+        let device_hex = hex_bytes(&device);
         fb.format_table(table_fd.as_fd(), table.len() as u32);
         fb.main_device(device.clone());
         fb.tranche_target_device(device);
@@ -2943,8 +3071,9 @@ impl CompositorState {
         fb.tranche_done();
         fb.done();
         log::info!(
-            "[wl] dmabuf feedback sent ({} pairs): {}",
+            "[wl] dmabuf feedback sent ({} pairs, device {}): {}",
             formats.len(),
+            device_hex,
             describe_dmabuf_formats(formats)
         );
     }
@@ -4723,6 +4852,42 @@ mod tests {
 
     fn pair_set(pairs: &[(u32, u64)]) -> HashSet<(u32, u64)> {
         pairs.iter().copied().collect()
+    }
+
+    #[test]
+    fn resolve_dmabuf_device_prefers_host_main_device() {
+        // Multi-GPU desk: host (Mutter) on renderD129
+        // (dev_t 0xe281, bytes LE 81 e2 …), this process's
+        // first render node renderD128 (dev_t 0xe280).
+        let host = vec![0x81, 0xe2, 0, 0, 0, 0, 0, 0];
+        let fallback = Some(vec![0x80, 0xe2, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(resolve_dmabuf_device(Some(&host), &fallback), Some(host));
+        // No host feedback yet: the fallback stands.
+        assert_eq!(resolve_dmabuf_device(None, &fallback), fallback);
+        // Neither known: no device (Chrome falls back to shm).
+        assert_eq!(resolve_dmabuf_device(None, &None), None);
+    }
+
+    #[test]
+    fn egl_context_candidates_prefer_es3_with_es2_fallback() {
+        // ES 3 first (RGB8 color-renderable, so the readback
+        // FBO is complete on a strict implementation), ES 2
+        // as the fallback for displays with no ES 3 config.
+        assert_eq!(EGL_CONTEXT_CANDIDATES.len(), 2);
+        assert_eq!(EGL_CONTEXT_CANDIDATES[0], (EGL_OPENGL_ES3_BIT, 3));
+        assert_eq!(EGL_CONTEXT_CANDIDATES[1], (EGL_OPENGL_ES2_BIT, 2));
+    }
+
+    /// Hardware-dependent (needs a working surfaceless EGL):
+    /// the dmabuf reader must construct its context — ES 3
+    /// preferred, ES 2 fallback — on this machine's EGL.
+    /// Ignored by default (CI has no GPU); run explicitly:
+    /// `cargo test -- --ignored dmabuf_reader_creates_context`.
+    #[test]
+    #[ignore]
+    fn dmabuf_reader_creates_context() {
+        let reader = DmabufReader::new().expect("surfaceless EGL reader");
+        drop(reader);
     }
 
     #[test]

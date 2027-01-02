@@ -2980,6 +2980,9 @@ impl eframe::App for ViewerApp {
                                 // re-sends feedback on its live
                                 // feedback objects).
                                 server.set_host_dmabuf_formats(host.supported_formats());
+                                if let Some(device) = host.main_device() {
+                                    server.set_host_dmabuf_device(device);
+                                }
                                 server.set_passthrough_consumer(true);
                                 server.set_passthrough_trace(host.trace());
                                 self.host_passthrough = Some(host);
