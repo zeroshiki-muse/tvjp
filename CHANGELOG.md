@@ -1,5 +1,9 @@
 # CHANGELOG — TVJP 開発の経緯
 
+## Unreleased
+
+- dmabuf 広告をホスト feedback との積集合に変更（0.7.3 回帰の根本修正）：0.7.3 では embedded server が Intel X_TILED を無条件で Chrome に広告し、Mutter-on-NVIDIA 環境で Chrome がそれを選んで host present と EGL readback の両方が塞がり Web が表示されなかった。広告する (format, modifier) を、ホストの dmabuf feedback（H）と自前 EGL の `eglQueryDmaBufModifiersEXT`（E）の積集合のうち ARGB/XRGB8888 に絞り、LINEAR／INVALID は常に広告する。feedback 到着前は LINEAR＋INVALID のみ、到着後に積集合へ更新する二段構え（広告は増えるだけで、Chrome が既に確保したバッファは有効なまま）。`present()` の supported 判定はもともと H を見ており、広告と同一出所になった。あわせて dmabuf feedback 送信ログを info 化（広告内容つき）、EGL readback の FBO／glReadPixels 失敗を初回のみ warn に上げた（`present()` 失敗は従来から warn）。NVIDIA 環境での効果は未検証。
+
 ## 0.7.3 (2027-01-02)
 
 - Mutter（GNOME）で dmabuf パススルーが有効にならない問題を修正：ホストの zwp_linux_dmabuf_feedback_v1.format_table は fd 経由で届くが、Mutter は書き込み後の offset（2560）をそのままにして送るため、従来の File::read_to_end() は 0 バイトしか読めず supported が 0 件になっていた。読み取りを mmap（PROT_READ・MAP_PRIVATE・offset 0・length size）に変え、size が 16 の倍数であること・ファイル長が size 以上であることを検証し、失敗時は空集合として警告する（正常扱いしない）。あわせて tranche の解析を実装：format_table は索引表で、tranche_formats の u16 index を照合して実際に広告された format/modifier だけを supported に入れる（従来の「全エントリを supported へ追加」は仕様上正しくない）。解決規則は main-device tranche の和集合、なければ全 tranche の和集合、tranche がなければ全テーブル（従来動作）。surface feedback と default feedback を比較した結果、同一だったため get_default_feedback() を維持。Mutter 実機での検証（frame-lag 60 秒・vidfull 80 秒・vidframe 80 秒）：format_table 2560 バイト・160 エントリを読め、supported 160 pairs、動画の format 0x34325241／modifier 0x100000000000001 が含まれ、toplevel は全ランで passthrough 100%（3339/3339・1829/1829・1977/1977）、toplevel の RGBA 読み戻しは 0 件（修正前は平均約 2.7ms/フレーム）、failed 0。AF は EF 約 49.4ms（Mutter の 3 フレームパイプライン）が支配的で、修正前の Mutter AF サンプルがないため AF の前後比較はできない。テスト：wayland_host に 13 件（offset 0／offset=size／mmap 失敗／size 非倍数／複数 tranche／重複 pair／不正 index／empty table／Mutter・weston の実測 fixture 再現）を追加。

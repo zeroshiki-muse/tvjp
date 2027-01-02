@@ -1407,6 +1407,15 @@ impl HostPassthrough {
         self.inner.lock().unwrap().error.clone()
     }
 
+    /// (format, modifier) pairs the host compositor advertised
+    /// in its dmabuf feedback (resolved at `try_new`). The
+    /// embedded server advertises the intersection of this set
+    /// with its own EGL-importable set to Chrome, so Chrome can
+    /// only pick buffers both sides can import.
+    pub fn supported_formats(&self) -> HashSet<(u32, u64)> {
+        self.inner.lock().unwrap().supported.clone()
+    }
+
     /// Whether a video buffer is currently attached.
     pub fn is_visible(&self) -> bool {
         self.inner.lock().unwrap().visible

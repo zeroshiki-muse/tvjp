@@ -87,9 +87,7 @@
 //!
 //! Compiled only with the `wayland` feature (opt-in, like `cef` /
 //! `servo`): `cargo build --features wayland`.
-use std::collections::HashMap;
-#[cfg(feature = "surface-trace")]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::io::{BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -261,6 +259,15 @@ struct Shared {
     /// validation rejection). The probe prints it so a zero
     /// dmabuf_frames run is diagnosable without a logger.
     dmabuf_last_error: String,
+    /// (format, modifier) pairs the host compositor advertised
+    /// in its dmabuf feedback, as resolved by the host
+    /// passthrough client (`wayland_host::HostPassthrough`).
+    /// `None` until the GUI hands the set over (it only exists
+    /// once the host feedback roundtrip completed): the server
+    /// advertises LINEAR + INVALID only until then, and the
+    /// host set afterwards. Written by the GUI thread, read by
+    /// the server thread.
+    host_dmabuf_formats: Option<HashSet<(u32, u64)>>,
     target_size: (u32, u32),
     /// Size last sent to Chrome in an xdg configure.
     configured: (u32, u32),
@@ -467,6 +474,16 @@ impl EmbeddedServer {
     /// EGL readback. `false` restores the old readback path.
     pub fn set_passthrough_consumer(&self, on: bool) {
         self.shared.lock().unwrap().passthrough_consumer = on;
+    }
+
+    /// Hand the host compositor's advertised dmabuf (format,
+    /// modifier) set to the server (from
+    /// `HostPassthrough::supported_formats`, after its feedback
+    /// roundtrip). The server re-advertises the host ∩ EGL
+    /// intersection to Chrome on its live feedback objects; until
+    /// this is called it advertises LINEAR + INVALID only.
+    pub fn set_host_dmabuf_formats(&self, formats: HashSet<(u32, u64)>) {
+        self.shared.lock().unwrap().host_dmabuf_formats = Some(formats);
     }
 
     /// Attach (or detach, with `None`) the passthrough latency
@@ -903,6 +920,20 @@ struct CompositorState {
     /// retry on every dmabuf frame; dmabuf buffers are refused
     /// and Chrome falls back to wl_shm.
     dmabuf_unavailable: bool,
+    /// (format, modifier) pairs this server's EGL can import
+    /// (`eglQueryDmaBufModifiersEXT`), queried once at server
+    /// start. `None` when the query failed: Chrome is then
+    /// advertised LINEAR + INVALID only.
+    egl_modifiers: Option<HashSet<(u32, u64)>>,
+    /// Live dmabuf feedback objects Chrome requested
+    /// (get_default_feedback / get_surface_feedback), kept so
+    /// the advertised set can be re-sent when the host feedback
+    /// arrives after Chrome connected. Removed on destroy.
+    dmabuf_feedbacks: Vec<ZwpLinuxDmabufFeedbackV1>,
+    /// (format, modifier) pairs last sent in a dmabuf feedback
+    /// sequence. Compared against the current set each server
+    /// loop iteration to detect the host-feedback update.
+    advertised_dmabuf: Vec<(u32, u64)>,
     /// dev_t for dmabuf feedback (main_device / tranche target),
     /// resolved once from the DRM render node.
     dmabuf_device: Option<Vec<u8>>,
@@ -985,20 +1016,223 @@ const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
 const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
-/// Intel X-tiling (i915), the modifier Chrome/Mesa use for
-/// GPU-allocated buffers on this machine.
-const DRM_FORMAT_MOD_X_TILED: u64 = 0x0100_0000_0000_0001;
 
-/// Formats + modifiers the server can import, in the order they
-/// appear in the dmabuf feedback format table.
-const DMABUF_FORMATS: [(u32, u64); 6] = [
-    (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
-    (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_X_TILED),
-    (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID),
-    (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
-    (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_X_TILED),
-    (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_INVALID),
-];
+/// (format, modifier) pairs advertised to Chrome in dmabuf
+/// feedback, in the order they appear in the format table.
+///
+/// This is a proxy compositor: the set is the intersection of
+/// what the host compositor advertised (H, from its dmabuf
+/// feedback) and what this server's EGL can import (E, from
+/// `eglQueryDmaBufModifiersEXT`), restricted to the two 32-bit
+/// RGB formats this server can handle. LINEAR and INVALID are
+/// always advertised for both formats even when they are in
+/// only one of H / E: both are universal fallbacks (every
+/// driver imports LINEAR, and INVALID lets the driver pick an
+/// implicit modifier), and the spec allows INVALID for legacy
+/// clients.
+///
+/// Before the host feedback arrives (H unknown) — or when the
+/// EGL query failed (E unknown) — the set is LINEAR + INVALID
+/// only. Advertising a tiled modifier neither side can import
+/// (the 0.7.3 regression: unconditional Intel X_TILED on an
+/// NVIDIA host) breaks both the host present path and the EGL
+/// readback fallback, so the safe subset is the initial value
+/// and the intersection is applied once H is known. The set
+/// only grows (LINEAR + INVALID, then + intersection), so a
+/// buffer Chrome allocated from an earlier feedback stays
+/// valid after an update.
+///
+/// Order is deterministic (per format: LINEAR, tiled modifiers
+/// ascending, INVALID) so the format table is stable across
+/// re-sends.
+fn advertise_dmabuf_formats(
+    host: Option<&HashSet<(u32, u64)>>,
+    egl: Option<&HashSet<(u32, u64)>>,
+) -> Vec<(u32, u64)> {
+    let mut out: Vec<(u32, u64)> = Vec::new();
+    let mut tiled: Vec<(u32, u64)> = Vec::new();
+    if let (Some(h), Some(e)) = (host, egl) {
+        for pair in h.intersection(e) {
+            let (format, modifier) = *pair;
+            if !matches!(format, DRM_FORMAT_ARGB8888 | DRM_FORMAT_XRGB8888) {
+                continue;
+            }
+            if modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID {
+                continue;
+            }
+            tiled.push((format, modifier));
+        }
+        tiled.sort_unstable();
+    }
+    for format in [DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888] {
+        out.push((format, DRM_FORMAT_MOD_LINEAR));
+        out.extend(tiled.iter().copied().filter(|(f, _)| *f == format));
+        out.push((format, DRM_FORMAT_MOD_INVALID));
+    }
+    out
+}
+
+/// One-line summary of an advertised set for the log:
+/// `ARGB8888: LINEAR, 0x100000000000001, INVALID; XRGB8888: …`.
+fn describe_dmabuf_formats(formats: &[(u32, u64)]) -> String {
+    fn modifier_name(m: u64) -> String {
+        match m {
+            DRM_FORMAT_MOD_LINEAR => "LINEAR".to_string(),
+            DRM_FORMAT_MOD_INVALID => "INVALID".to_string(),
+            _ => format!("{m:#x}"),
+        }
+    }
+    fn format_name(f: u32) -> String {
+        match f {
+            DRM_FORMAT_ARGB8888 => "ARGB8888".to_string(),
+            DRM_FORMAT_XRGB8888 => "XRGB8888".to_string(),
+            _ => format!("{f:#x}"),
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for format in [DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888] {
+        let mods: Vec<String> = formats
+            .iter()
+            .filter(|(f, _)| *f == format)
+            .map(|(_, m)| modifier_name(*m))
+            .collect();
+        if !mods.is_empty() {
+            parts.push(format!("{}: {}", format_name(format), mods.join(", ")));
+        }
+    }
+    parts.join("; ")
+}
+
+/// (format, modifier) pairs this server's EGL can import, from
+/// `eglQueryDmaBufModifiersEXT` on a throwaway surfaceless
+/// display. `None` when EGL is missing or the extension is
+/// unavailable: the caller then advertises LINEAR + INVALID
+/// only. Only the two RGB formats are queried; a modifier the
+/// query does not report is never advertised, so Chrome cannot
+/// pick a buffer this EGL cannot `eglCreateImage`.
+fn query_egl_dmabuf_modifiers() -> Option<HashSet<(u32, u64)>> {
+    unsafe fn sym<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Option<T> {
+        lib.get::<T>(name).ok().map(|s| *s)
+    }
+    unsafe fn proc<T>(
+        get_proc: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void,
+        name: &[u8],
+    ) -> Option<T> {
+        let cname = std::ffi::CString::new(name).ok()?;
+        let p = get_proc(cname.as_ptr());
+        if p.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute_copy::<*mut std::ffi::c_void, T>(&p))
+    }
+    let egl_lib = unsafe { libloading::Library::new("libEGL.so.1") }.ok()?;
+    let result: Option<HashSet<(u32, u64)>> = (|| {
+        let get_display: unsafe extern "C" fn(*mut std::ffi::c_void) -> EglDisplay =
+            unsafe { sym(&egl_lib, b"eglGetDisplay\0") }?;
+        let get_platform_display: unsafe extern "C" fn(
+            u32,
+            *mut std::ffi::c_void,
+            *const i32,
+        ) -> EglDisplay = unsafe { sym(&egl_lib, b"eglGetPlatformDisplay\0") }?;
+        let initialize: unsafe extern "C" fn(EglDisplay, *mut i32, *mut i32) -> i32 =
+            unsafe { sym(&egl_lib, b"eglInitialize\0") }?;
+        let get_proc_address: unsafe extern "C" fn(
+            *const std::ffi::c_char,
+        ) -> *mut std::ffi::c_void = unsafe { sym(&egl_lib, b"eglGetProcAddress\0") }?;
+        // Same display as DmabufReader: surfaceless Mesa.
+        let display = unsafe {
+            get_platform_display(
+                EGL_PLATFORM_SURFACELESS_MESA,
+                EGL_DEFAULT_DISPLAY,
+                std::ptr::null(),
+            )
+        };
+        let display = if display.is_null() {
+            unsafe { get_display(EGL_DEFAULT_DISPLAY) }
+        } else {
+            display
+        };
+        if display.is_null() {
+            return None;
+        }
+        if unsafe { initialize(display, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+            return None;
+        }
+        // EGL_EXT_image_dma_buf_import_modifiers.
+        let query_formats: unsafe extern "C" fn(EglDisplay, i32, *mut i32, *mut i32) -> i32 =
+            unsafe { proc(get_proc_address, b"eglQueryDmaBufFormatsEXT") }?;
+        let query_modifiers: unsafe extern "C" fn(
+            EglDisplay,
+            i32,
+            i32,
+            *mut u64,
+            *mut i32,
+            *mut i32,
+        ) -> i32 = unsafe { proc(get_proc_address, b"eglQueryDmaBufModifiersEXT") }?;
+        let mut n_formats = 0i32;
+        if unsafe { query_formats(display, 0, std::ptr::null_mut(), &mut n_formats) } == 0
+            || n_formats <= 0
+        {
+            return None;
+        }
+        let mut formats = vec![0i32; n_formats as usize];
+        let mut got = 0i32;
+        if unsafe { query_formats(display, n_formats, formats.as_mut_ptr(), &mut got) } == 0 {
+            return None;
+        }
+        formats.truncate(got.max(0) as usize);
+        let mut out = HashSet::new();
+        for &format in &formats {
+            if !matches!(format as u32, DRM_FORMAT_ARGB8888 | DRM_FORMAT_XRGB8888) {
+                continue;
+            }
+            let mut n_mods = 0i32;
+            if unsafe {
+                query_modifiers(
+                    display,
+                    format,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut n_mods,
+                )
+            } == 0
+                || n_mods <= 0
+            {
+                continue;
+            }
+            let mut mods = vec![0u64; n_mods as usize];
+            let mut got_mods = 0i32;
+            if unsafe {
+                query_modifiers(
+                    display,
+                    format,
+                    n_mods,
+                    mods.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    &mut got_mods,
+                )
+            } == 0
+            {
+                continue;
+            }
+            mods.truncate(got_mods.max(0) as usize);
+            for m in mods {
+                out.insert((format as u32, m));
+            }
+        }
+        Some(out)
+    })();
+    // The display is process-lifetime (like DmabufReader's):
+    // deliberately leak the library instead of dlclosing under
+    // a live EGL display.
+    std::mem::forget(egl_lib);
+    match &result {
+        Some(set) => log::debug!("[wl] dmabuf: EGL importable modifiers: {} pairs", set.len()),
+        None => log::debug!("[wl] dmabuf: EGL modifier query unavailable (LINEAR+INVALID only)"),
+    }
+    result
+}
 
 /// dev_t of the DRM render node the EGL import runs on
 /// (/dev/dri/renderD128, falling back to card nodes). Sent to
@@ -1022,9 +1256,9 @@ fn drm_render_device() -> Option<Vec<u8>> {
 /// Format table for dmabuf feedback: one 16-byte entry per
 /// (format, modifier) pair — format u32, 4 bytes padding,
 /// modifier u64, all native-endian (linux-dmabuf-v1.xml).
-fn dmabuf_format_table() -> Vec<u8> {
-    let mut t = Vec::with_capacity(DMABUF_FORMATS.len() * 16);
-    for (format, modifier) in DMABUF_FORMATS {
+fn dmabuf_format_table(formats: &[(u32, u64)]) -> Vec<u8> {
+    let mut t = Vec::with_capacity(formats.len() * 16);
+    for (format, modifier) in formats {
         t.extend_from_slice(&format.to_ne_bytes());
         t.extend_from_slice(&0u32.to_ne_bytes());
         t.extend_from_slice(&modifier.to_ne_bytes());
@@ -1424,7 +1658,10 @@ impl DmabufReader {
             let err = (self.gl_get_error)();
             self.last_error =
                 format!("dmabuf read: incomplete FBO status={status:#x} gl_err={err:#x}");
-            log::debug!("[wl] dmabuf: {}", self.last_error);
+            if !self.warned {
+                self.warned = true;
+                log::warn!("[wl] dmabuf: {}", self.last_error);
+            }
             (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, 0);
             return None;
         }
@@ -1442,7 +1679,10 @@ impl DmabufReader {
         (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, 0);
         if err != 0 {
             self.last_error = format!("dmabuf read: glReadPixels gl_err={err:#x}");
-            log::debug!("[wl] dmabuf: {}", self.last_error);
+            if !self.warned {
+                self.warned = true;
+                log::warn!("[wl] dmabuf: {}", self.last_error);
+            }
             return None;
         }
         if y_invert {
@@ -1503,6 +1743,13 @@ fn run_server(
     let socket = ListeningSocket::bind(&socket_name)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e:?}")))?;
     let _ = name_tx.send(socket_name);
+    // Query what this EGL can import before any client binds:
+    // the first dmabuf feedback must already be the host ∩ EGL
+    // intersection (or LINEAR + INVALID when either side is
+    // unknown), not a fixed list. The query needs only a
+    // display, not the reader's context/GL objects.
+    let egl_modifiers = query_egl_dmabuf_modifiers();
+    let initial_advertised = advertise_dmabuf_formats(None, egl_modifiers.as_ref());
     let mut state = CompositorState {
         shared: shared.clone(),
         input_rx,
@@ -1540,6 +1787,9 @@ fn run_server(
         dmabuf_params: HashMap::new(),
         dmabuf_reader: None,
         dmabuf_unavailable: false,
+        egl_modifiers,
+        dmabuf_feedbacks: Vec::new(),
+        advertised_dmabuf: initial_advertised,
         dmabuf_device: None,
         pending_release: Vec::new(),
         #[cfg(feature = "surface-trace")]
@@ -1563,6 +1813,7 @@ fn run_server(
         state.maybe_configure();
         display.dispatch_clients(&mut state)?;
         display.flush_clients()?;
+        state.maybe_refresh_dmabuf_feedback();
         state.pump_selection_read();
         state.maybe_offer_host_clipboard();
         if stop.load(Ordering::SeqCst) {
@@ -2599,7 +2850,7 @@ impl GlobalDispatch<WlShm, ()> for CompositorState {
 
 impl GlobalDispatch<ZwpLinuxDmabufV1, ()> for CompositorState {
     fn bind(
-        _state: &mut CompositorState,
+        state: &mut CompositorState,
         _handle: &DisplayHandle,
         _client: &Client,
         resource: New<ZwpLinuxDmabufV1>,
@@ -2610,20 +2861,15 @@ impl GlobalDispatch<ZwpLinuxDmabufV1, ()> for CompositorState {
         // format / modifier events are deprecated at interface
         // version 4 and must not be sent to v4+ clients (they use
         // feedback instead). Only legacy (< 4) clients get them.
+        // The advertised set is the same host ∩ EGL
+        // intersection as feedback (LINEAR + INVALID only until
+        // the host feedback arrives).
         if dmabuf.version() < 4 {
             for format in [DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888] {
                 dmabuf.format(format);
-                for modifier in [
-                    DRM_FORMAT_MOD_LINEAR,
-                    DRM_FORMAT_MOD_X_TILED,
-                    DRM_FORMAT_MOD_INVALID,
-                ] {
-                    dmabuf.modifier(
-                        format,
-                        (modifier >> 32) as u32,
-                        modifier as u32,
-                    );
-                }
+            }
+            for (format, modifier) in state.advertised_dmabuf_formats() {
+                dmabuf.modifier(format, (modifier >> 32) as u32, modifier as u32);
             }
         }
         log::debug!("[wl] linux_dmabuf bind version={}", dmabuf.version());
@@ -2631,14 +2877,49 @@ impl GlobalDispatch<ZwpLinuxDmabufV1, ()> for CompositorState {
 }
 
 impl CompositorState {
+    /// The (format, modifier) pairs to advertise to Chrome right
+    /// now: the host ∩ EGL intersection (see
+    /// `advertise_dmabuf_formats`), LINEAR + INVALID only until
+    /// the host feedback arrives.
+    fn advertised_dmabuf_formats(&self) -> Vec<(u32, u64)> {
+        let host = self.shared.lock().unwrap().host_dmabuf_formats.clone();
+        advertise_dmabuf_formats(host.as_ref(), self.egl_modifiers.as_ref())
+    }
+
+    /// Re-send dmabuf feedback when the advertised set changed
+    /// (the host feedback arrived after Chrome already
+    /// connected, so its first feedback was LINEAR + INVALID
+    /// only). The spec allows re-sending a full sequence when
+    /// the compositor's parameters change; Chrome rebuilds its
+    /// modifier list from it and allocates later buffers from
+    /// the new set. The set only grows, so buffers Chrome
+    /// already allocated stay valid.
+    fn maybe_refresh_dmabuf_feedback(&mut self) {
+        if self.dmabuf_feedbacks.is_empty() {
+            return;
+        }
+        let current = self.advertised_dmabuf_formats();
+        if current == self.advertised_dmabuf {
+            return;
+        }
+        log::info!(
+            "[wl] dmabuf feedback updated (host feedback arrived): {}",
+            describe_dmabuf_formats(&current)
+        );
+        let feedbacks = self.dmabuf_feedbacks.clone();
+        for fb in &feedbacks {
+            self.send_dmabuf_feedback(fb, &current);
+        }
+        self.advertised_dmabuf = current;
+    }
+
     /// Send one full dmabuf feedback sequence (format table,
     /// main device, one tranche, done) on a feedback object
-    /// Chrome requested. The tranche advertises the formats in
-    /// `DMABUF_FORMATS` on the DRM render node the EGL import
-    /// runs on. With no DRM node (no /dev/dri), no feedback is
-    /// sent: Chrome then has nothing to allocate from and falls
-    /// back to wl_shm.
-    fn send_dmabuf_feedback(&mut self, fb: &ZwpLinuxDmabufFeedbackV1) {
+    /// Chrome requested. The tranche advertises `formats` on
+    /// the DRM render node the EGL import runs on. With no DRM
+    /// node (no /dev/dri), no feedback is sent: Chrome then has
+    /// nothing to allocate from and falls back to wl_shm.
+    fn send_dmabuf_feedback(&mut self, fb: &ZwpLinuxDmabufFeedbackV1, formats: &[(u32, u64)]) {
         use std::os::unix::io::AsFd;
         if self.dmabuf_device.is_none() {
             self.dmabuf_device = drm_render_device();
@@ -2647,7 +2928,7 @@ impl CompositorState {
             log::debug!("[wl] dmabuf feedback: no DRM render node, skipping");
             return;
         };
-        let table = dmabuf_format_table();
+        let table = dmabuf_format_table(formats);
         let Some(table_fd) = memfd_bytes("tvjp-dmabuf-formats", &table) else {
             return;
         };
@@ -2655,25 +2936,33 @@ impl CompositorState {
         fb.main_device(device.clone());
         fb.tranche_target_device(device);
         fb.tranche_flags(zwp_linux_dmabuf_feedback_v1::TrancheFlags::empty());
-        let indices: Vec<u8> = (0..DMABUF_FORMATS.len() as u16)
+        let indices: Vec<u8> = (0..formats.len() as u16)
             .flat_map(|i| i.to_ne_bytes())
             .collect();
         fb.tranche_formats(indices);
         fb.tranche_done();
         fb.done();
-        log::debug!("[wl] dmabuf feedback sent ({} formats)", DMABUF_FORMATS.len());
+        log::info!(
+            "[wl] dmabuf feedback sent ({} pairs): {}",
+            formats.len(),
+            describe_dmabuf_formats(formats)
+        );
     }
 
     /// Validate collected params for create / create_immed:
     /// exactly one plane, a supported single-plane RGB format,
-    /// positive dimensions, sane stride/offset. Returns the
-    /// `y_invert` flag on success, or a rejection reason.
+    /// positive dimensions, sane stride/offset. The
+    /// (format, modifier) must be one currently advertised to
+    /// Chrome (`advertised`); the advertised set only grows, so
+    /// a buffer from an earlier feedback stays valid. Returns
+    /// the `y_invert` flag on success, or a rejection reason.
     fn validate_dmabuf_params(
         params: &DmabufParams,
         width: i32,
         height: i32,
         format: u32,
         flags: WEnum<zwp_linux_buffer_params_v1::Flags>,
+        advertised: &[(u32, u64)],
     ) -> Result<bool, &'static str> {
         if params.planes.len() != 1 {
             return Err("plane count != 1");
@@ -2688,7 +2977,7 @@ impl CompositorState {
         if p.plane_idx != 0 || p.stride < width as u32 * 4 {
             return Err("bad plane idx or stride");
         }
-        if !DMABUF_FORMATS
+        if !advertised
             .iter()
             .any(|(f, m)| *f == format && *m == p.modifier)
         {
@@ -2730,12 +3019,18 @@ impl Dispatch<ZwpLinuxDmabufV1, ()> for CompositorState {
             zwp_linux_dmabuf_v1::Request::GetDefaultFeedback { id } => {
                 let fb = data_init.init(id, ());
                 log::debug!("[wl] dmabuf get_default_feedback {:?}", fb.id());
-                state.send_dmabuf_feedback(&fb);
+                let formats = state.advertised_dmabuf_formats();
+                state.send_dmabuf_feedback(&fb, &formats);
+                state.advertised_dmabuf = formats;
+                state.dmabuf_feedbacks.push(fb);
             }
             zwp_linux_dmabuf_v1::Request::GetSurfaceFeedback { id, .. } => {
                 let fb = data_init.init(id, ());
                 log::debug!("[wl] dmabuf get_surface_feedback {:?}", fb.id());
-                state.send_dmabuf_feedback(&fb);
+                let formats = state.advertised_dmabuf_formats();
+                state.send_dmabuf_feedback(&fb, &formats);
+                state.advertised_dmabuf = formats;
+                state.dmabuf_feedbacks.push(fb);
             }
             zwp_linux_dmabuf_v1::Request::Destroy => {}
             _ => {}
@@ -2790,7 +3085,15 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ()> for CompositorState {
                 let Some(params) = state.dmabuf_params.remove(&id) else {
                     return;
                 };
-                match Self::validate_dmabuf_params(&params, width, height, format, flags) {
+                let advertised = state.advertised_dmabuf_formats();
+                match Self::validate_dmabuf_params(
+                    &params,
+                    width,
+                    height,
+                    format,
+                    flags,
+                    &advertised,
+                ) {
                     Ok(y_invert) => {
                         match client.create_resource::<WlBuffer, (), CompositorState>(
                             dhandle, 1, (),
@@ -2852,7 +3155,15 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ()> for CompositorState {
                 // and Chrome falls back to wl_shm for the next
                 // frame) instead of killing the client.
                 let buffer = data_init.init(buffer_id, ());
-                match Self::validate_dmabuf_params(&params, width, height, format, flags) {
+                let advertised = state.advertised_dmabuf_formats();
+                match Self::validate_dmabuf_params(
+                    &params,
+                    width,
+                    height,
+                    format,
+                    flags,
+                    &advertised,
+                ) {
                     Ok(y_invert) => {
                         log::info!(
                             "[wl] dmabuf create_immed {width}x{height} format={format:#x} modifier={:#x}",
@@ -2920,17 +3231,33 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ()> for CompositorState {
 
 impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for CompositorState {
     fn request(
-        _state: &mut CompositorState,
+        state: &mut CompositorState,
         _client: &Client,
-        _resource: &ZwpLinuxDmabufFeedbackV1,
-        _request: zwp_linux_dmabuf_feedback_v1::Request,
+        resource: &ZwpLinuxDmabufFeedbackV1,
+        request: zwp_linux_dmabuf_feedback_v1::Request,
         _data: &(),
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, CompositorState>,
     ) {
-        // The feedback object has no requests other than destroy,
-        // which needs no server action (nothing is stored per
-        // feedback object).
+        // The feedback object has no requests other than destroy:
+        // drop it from the re-send list (destroyed() below does
+        // the same, so an explicit destroy is idempotent).
+        if let zwp_linux_dmabuf_feedback_v1::Request::Destroy = request {
+            let id = resource.id();
+            state.dmabuf_feedbacks.retain(|fb| fb.id() != id);
+        }
+    }
+
+    fn destroyed(
+        state: &mut CompositorState,
+        _client: ClientId,
+        resource: &ZwpLinuxDmabufFeedbackV1,
+        _data: &(),
+    ) {
+        // Also fires on client disconnect: never re-send feedback
+        // on a dead object.
+        let id = resource.id();
+        state.dmabuf_feedbacks.retain(|fb| fb.id() != id);
     }
 }
 
@@ -4381,6 +4708,170 @@ mod tests {
         assert_eq!(keycode_for_egui_key(Key::ArrowUp), Some(103));
         assert_eq!(keycode_for_egui_key(Key::F1), Some(59));
         assert_eq!(keycode_for_egui_key(Key::Copy), None);
+    }
+
+    // ---- dmabuf advertise set (host ∩ EGL intersection) ----
+    //
+    // The Intel X_TILED modifier is 0x0100000000000001 and an
+    // NVIDIA block-linear modifier is 0x0300000000606010
+    // (values from the standard survey; only their membership
+    // matters here).
+
+    const X_TILED: u64 = 0x0100_0000_0000_0001;
+    const Y_TILED: u64 = 0x0100_0000_0000_0002;
+    const NVIDIA_BLOCK_LINEAR: u64 = 0x0300_0000_0060_6010;
+
+    fn pair_set(pairs: &[(u32, u64)]) -> HashSet<(u32, u64)> {
+        pairs.iter().copied().collect()
+    }
+
+    #[test]
+    fn advertise_before_host_feedback_is_linear_invalid_only() {
+        // No host feedback yet (or no EGL query result): the
+        // safe subset, never a tiled modifier.
+        let got = advertise_dmabuf_formats(None, None);
+        assert_eq!(
+            got,
+            vec![
+                (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+                (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID),
+                (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+                (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_INVALID),
+            ]
+        );
+        // EGL known but host unknown: still the safe subset.
+        let egl = pair_set(&[
+            (DRM_FORMAT_ARGB8888, X_TILED),
+            (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+        ]);
+        assert_eq!(
+            advertise_dmabuf_formats(None, Some(&egl)),
+            advertise_dmabuf_formats(None, None)
+        );
+    }
+
+    #[test]
+    fn advertise_intel_host_keeps_intel_tiling() {
+        // Intel host + Intel EGL: X_TILED survives (performance
+        // kept); Y_TILED, which the EGL cannot import, is out.
+        let host = pair_set(&[
+            (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+            (DRM_FORMAT_ARGB8888, X_TILED),
+            (DRM_FORMAT_ARGB8888, Y_TILED),
+            (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID),
+            (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+            (DRM_FORMAT_XRGB8888, X_TILED),
+        ]);
+        let egl = pair_set(&[
+            (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+            (DRM_FORMAT_ARGB8888, X_TILED),
+            (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID),
+            (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+            (DRM_FORMAT_XRGB8888, X_TILED),
+        ]);
+        let got = advertise_dmabuf_formats(Some(&host), Some(&egl));
+        assert_eq!(
+            got,
+            vec![
+                (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+                (DRM_FORMAT_ARGB8888, X_TILED),
+                (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID),
+                (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+                (DRM_FORMAT_XRGB8888, X_TILED),
+                (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_INVALID),
+            ]
+        );
+        assert!(!got.contains(&(DRM_FORMAT_ARGB8888, Y_TILED)));
+    }
+
+    #[test]
+    fn advertise_nvidia_host_excludes_intel_tiling() {
+        // The 0.7.3 regression: an NVIDIA host never advertises
+        // X_TILED, so it cannot leak into Chrome's list even
+        // when this EGL (Intel, in the test) could import it.
+        let host = pair_set(&[
+            (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+            (DRM_FORMAT_ARGB8888, NVIDIA_BLOCK_LINEAR),
+            (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID),
+            (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+            (DRM_FORMAT_XRGB8888, NVIDIA_BLOCK_LINEAR),
+        ]);
+        let egl = pair_set(&[
+            (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+            (DRM_FORMAT_ARGB8888, X_TILED),
+            (DRM_FORMAT_ARGB8888, NVIDIA_BLOCK_LINEAR),
+            (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID),
+            (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+            (DRM_FORMAT_XRGB8888, X_TILED),
+            (DRM_FORMAT_XRGB8888, NVIDIA_BLOCK_LINEAR),
+        ]);
+        let got = advertise_dmabuf_formats(Some(&host), Some(&egl));
+        assert_eq!(
+            got,
+            vec![
+                (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+                (DRM_FORMAT_ARGB8888, NVIDIA_BLOCK_LINEAR),
+                (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID),
+                (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+                (DRM_FORMAT_XRGB8888, NVIDIA_BLOCK_LINEAR),
+                (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_INVALID),
+            ]
+        );
+        assert!(!got.contains(&(DRM_FORMAT_ARGB8888, X_TILED)));
+        assert!(!got.contains(&(DRM_FORMAT_XRGB8888, X_TILED)));
+    }
+
+    #[test]
+    fn advertise_linear_invalid_always_present() {
+        // LINEAR / INVALID are advertised even when they are in
+        // neither side: they are universal fallbacks.
+        let host = pair_set(&[(DRM_FORMAT_ARGB8888, X_TILED)]);
+        let egl = pair_set(&[(DRM_FORMAT_ARGB8888, X_TILED)]);
+        let got = advertise_dmabuf_formats(Some(&host), Some(&egl));
+        assert!(got.contains(&(DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR)));
+        assert!(got.contains(&(DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID)));
+        assert!(got.contains(&(DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR)));
+        assert!(got.contains(&(DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_INVALID)));
+        // Non-RGB formats in either set never leak through.
+        let host = pair_set(&[(0x3231_4e56, X_TILED)]);
+        let egl = pair_set(&[(0x3231_4e56, X_TILED)]);
+        let got = advertise_dmabuf_formats(Some(&host), Some(&egl));
+        assert!(!got.iter().any(|(f, _)| *f == 0x3231_4e56));
+    }
+
+    #[test]
+    fn advertise_set_only_grows() {
+        // Feedback before the host set arrives is a subset of
+        // the feedback after it: buffers Chrome allocated early
+        // stay valid.
+        let before = advertise_dmabuf_formats(None, None);
+        let host = pair_set(&[
+            (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+            (DRM_FORMAT_ARGB8888, X_TILED),
+            (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID),
+        ]);
+        let egl = pair_set(&[
+            (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+            (DRM_FORMAT_ARGB8888, X_TILED),
+        ]);
+        let after = advertise_dmabuf_formats(Some(&host), Some(&egl));
+        let after_set: HashSet<(u32, u64)> = after.iter().copied().collect();
+        assert!(before.iter().all(|p| after_set.contains(p)));
+    }
+
+    #[test]
+    fn describe_advertised_formats() {
+        let formats = vec![
+            (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+            (DRM_FORMAT_ARGB8888, X_TILED),
+            (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID),
+            (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+            (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_INVALID),
+        ];
+        assert_eq!(
+            describe_dmabuf_formats(&formats),
+            "ARGB8888: LINEAR, 0x100000000000001, INVALID; XRGB8888: LINEAR, INVALID"
+        );
     }
 
     // ---- live-Chrome probe (ignored: needs google-chrome +

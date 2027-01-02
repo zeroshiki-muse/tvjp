@@ -2972,6 +2972,14 @@ impl eframe::App for ViewerApp {
                         match crate::wayland_host::HostPassthrough::try_new(frame) {
                             Ok(host) => {
                                 log::info!("[wl] dmabuf passthrough active (host subsurface)");
+                                // Hand the host's advertised set to
+                                // the embedded server: from now on
+                                // Chrome is advertised the host ∩
+                                // EGL intersection instead of LINEAR
+                                // + INVALID only (the server
+                                // re-sends feedback on its live
+                                // feedback objects).
+                                server.set_host_dmabuf_formats(host.supported_formats());
                                 server.set_passthrough_consumer(true);
                                 server.set_passthrough_trace(host.trace());
                                 self.host_passthrough = Some(host);
